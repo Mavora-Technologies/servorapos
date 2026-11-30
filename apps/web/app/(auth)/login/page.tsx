@@ -1,4 +1,4 @@
-// apps/web/app/login/page.tsx
+// apps/web/app/[auth]/login/page.tsx
 import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import LoginClient from '@/components/auth/LoginClient';

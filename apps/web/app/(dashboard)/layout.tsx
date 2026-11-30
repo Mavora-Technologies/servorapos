@@ -1,7 +1,7 @@
 // apps/web/app/(dashboard)/layout.tsx
 'use client';
 
-import { useEffect, useState, useRef, useTransition } from 'react';
+import { useEffect, useState, useRef, useTransition, useCallback } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -30,6 +30,14 @@ import {
   getLandingRouteLabel,
   isKioskOnlySession,
 } from '@/lib/rbac';
+import PosIdleSplashLock, {
+  type PosDisplaySettingsDTO,
+  type PosSplashMenuItem,
+} from '@/components/pos/PosIdleSplashLock';
+import PosPinKioskOverlay, {
+  type KioskOperatorOption,
+  type SwitchedOperatorSession,
+} from '@/components/pos/PosPinKioskOverlay';
 
 interface UserProfile {
   id: number;
@@ -51,7 +59,7 @@ interface BranchRecord {
 
 interface WorkspaceInfo {
   user: UserProfile;
-  business: { id: number; name: string };
+  business: { id: number; name: string; currency?: string };
   branch: { id: number; name: string; code: string };
 }
 
@@ -72,7 +80,13 @@ interface BranchSwitchedDetail {
   branchCode?: string;
 }
 
+const TAB_SESSION_KEY = 'servora_tab_session_active';
+const POS_LOCK_STORAGE_KEY = 'servora_pos_terminal_locked';
+const POS_TERMINAL_ID_STORAGE_KEY = 'servora_pos_terminal_id';
+
 function clearSessionStorage(): void {
+  if (typeof window === 'undefined') return;
+  sessionStorage.removeItem(TAB_SESSION_KEY);
   localStorage.removeItem('servora_token');
   localStorage.removeItem('token');
   localStorage.removeItem('servora_kiosk_mode');
@@ -81,6 +95,7 @@ function clearSessionStorage(): void {
   localStorage.removeItem('servora_active_branch_name');
   localStorage.removeItem('servora_cached_workspace');
   localStorage.removeItem('servora_cached_branches');
+  localStorage.removeItem(POS_LOCK_STORAGE_KEY);
 }
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -107,6 +122,24 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   // Notifications State
   const [notifications, setNotifications] = useState<HeaderNotification[]>([]);
 
+  // Global Inactivity Splash Screen & PIN Lock State (inherited by all dashboard pages)
+  const [terminalId, setTerminalId] = useState<string>('');
+  const [isGlobalLocked, setIsGlobalLocked] = useState(false);
+  const [isGlobalSplashOpen, setIsGlobalSplashOpen] = useState(false);
+  const [isGlobalPinOpen, setIsGlobalPinOpen] = useState(false);
+  const [globalOperators, setGlobalOperators] = useState<KioskOperatorOption[]>([]);
+  const [globalSplashItems, setGlobalSplashItems] = useState<PosSplashMenuItem[]>([]);
+  const [globalSplashSettings, setGlobalSplashSettings] = useState<PosDisplaySettingsDTO>({
+    branchId: null,
+    displayMode: 'TOP_SELLERS',
+    inactivityTimeoutSeconds: 180,
+    slideIntervalSeconds: 6,
+    showPrices: true,
+    headline: null,
+    subheadline: null,
+    curatedMenuItemIds: [],
+  });
+
   const branchRef = useRef<HTMLDivElement>(null);
   const userRef = useRef<HTMLDivElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
@@ -128,6 +161,31 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     document.addEventListener('mousedown', handleOutsideClick);
     return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  // Load Splash Display Config & Authorized Branch Operators for Global Lock Screen
+  const loadGlobalLockContext = useCallback(async (branchId?: number | null) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (!branchId) return;
+
+    try {
+      const [splashRes, opsRes] = await Promise.all([
+        fetchApi(`/api/v1/pos/splash-display?branchId=${branchId}`).catch(() => null),
+        fetchApi(`/api/v1/pos/kiosk-operators?branchId=${branchId}`).catch(() => null),
+      ]);
+
+      if (splashRes?.data?.settings) {
+        setGlobalSplashSettings(splashRes.data.settings);
+      }
+      if (Array.isArray(splashRes?.data?.items)) {
+        setGlobalSplashItems(splashRes.data.items);
+      }
+      if (Array.isArray(opsRes?.data)) {
+        setGlobalOperators(opsRes.data);
+      }
+    } catch {
+      // Non-blocking fallback
+    }
   }, []);
 
   // Listen for branch switches, POS PIN operator switches, and kiosk state updates
@@ -161,10 +219,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
   }, []);
 
-  // Offline-resilient session & branch bootstrap with reconnect listener
+  // Tab-Close Session Termination + Offline-Resilient Session & Branch Bootstrap
   useEffect(() => {
     const token = localStorage.getItem('servora_token');
-    if (!token) {
+    const isKiosk = localStorage.getItem('servora_kiosk_mode') === 'true';
+    const hasActiveTabSession = sessionStorage.getItem(TAB_SESSION_KEY) === '1';
+
+    // 1. If no token OR browser tab was closed & reopened (sessionStorage cleared), end session and require login
+    if (!token || (!hasActiveTabSession && !isKiosk)) {
+      if (token && !hasActiveTabSession && !isKiosk) {
+        clearSessionStorage();
+      }
       const currentPath =
         typeof window !== 'undefined' ? window.location.pathname + window.location.search : '';
       const nextParam =
@@ -173,10 +238,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       return;
     }
 
-    setIsKioskModeFlag(localStorage.getItem('servora_kiosk_mode') === 'true');
+    // Ensure stable terminalId exists for backend TERMINAL_BRANCH lockout tracking
+    let storedTermId = localStorage.getItem(POS_TERMINAL_ID_STORAGE_KEY);
+    if (!storedTermId) {
+      storedTermId = `POS-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+      localStorage.setItem(POS_TERMINAL_ID_STORAGE_KEY, storedTermId);
+    }
+    setTerminalId(storedTermId);
+
+    // Hydrate reload-proof lock state on non-/pos dashboard pages
+    if (localStorage.getItem(POS_LOCK_STORAGE_KEY) === 'true') {
+      setIsGlobalLocked(true);
+      setIsGlobalSplashOpen(true);
+      setIsGlobalPinOpen(false);
+    }
+
+    setIsKioskModeFlag(isKiosk);
     setIsAuthorized(true);
 
-    // 1. Hydrate immediately from cached workspace
+    // 2. Hydrate immediately from cached workspace
     try {
       const cachedWorkspace = localStorage.getItem('servora_cached_workspace');
       if (cachedWorkspace) {
@@ -214,7 +294,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           setWorkspace(meRes.data);
           localStorage.setItem('servora_cached_workspace', JSON.stringify(meRes.data));
 
-          // Capability-based (SaaS-safe) check via `pos.kiosk` permission — never hardcoded role names
           const meIsKiosk = isKioskOnlySession(
             meRes.data.user?.permissions,
             meRes.data.user?.role
@@ -309,6 +388,105 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
   }, [router]);
 
+  // Fetch Splash Display & Operators whenever activeBranchId changes (for global dashboard lock)
+  useEffect(() => {
+    if (isAuthorized && activeBranchId && pathname !== '/pos') {
+      void loadGlobalLockContext(activeBranchId);
+    }
+  }, [isAuthorized, activeBranchId, pathname, loadGlobalLockContext]);
+
+  const lockWorkspaceToSplash = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(POS_LOCK_STORAGE_KEY, 'true');
+      const stationToken = localStorage.getItem('servora_kiosk_station_token');
+      if (stationToken) {
+        localStorage.setItem('servora_token', stationToken);
+        localStorage.removeItem('token');
+      }
+    }
+    setIsBranchDropdownOpen(false);
+    setIsUserMenuOpen(false);
+    setIsNotificationsOpen(false);
+    setIsMobileMenuOpen(false);
+    setIsGlobalLocked(true);
+    setIsGlobalPinOpen(false);
+    setIsGlobalSplashOpen(true);
+  }, []);
+
+  // Global Inactivity Auto-Lock Timer (runs on all dashboard pages except /pos, which manages its own register-aware splash)
+  useEffect(() => {
+    if (!isAuthorized || pathname === '/pos') return;
+
+    const timeoutSec = globalSplashSettings.inactivityTimeoutSeconds;
+    if (!timeoutSec || timeoutSec <= 0 || isGlobalSplashOpen || isGlobalPinOpen) {
+      return;
+    }
+
+    let idleTimer: ReturnType<typeof setTimeout>;
+    const resetIdleTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        lockWorkspaceToSplash();
+      }, timeoutSec * 1000);
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'wheel',
+    ];
+    activityEvents.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+    resetIdleTimer();
+
+    return () => {
+      clearTimeout(idleTimer);
+      activityEvents.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
+    };
+  }, [
+    isAuthorized,
+    pathname,
+    globalSplashSettings.inactivityTimeoutSeconds,
+    isGlobalSplashOpen,
+    isGlobalPinOpen,
+    lockWorkspaceToSplash,
+  ]);
+
+  const handleGlobalOperatorUnlocked = useCallback(
+    (session: SwitchedOperatorSession) => {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem(POS_LOCK_STORAGE_KEY);
+        localStorage.setItem('servora_token', session.token);
+        sessionStorage.setItem(TAB_SESSION_KEY, '1');
+
+        try {
+          const cached = localStorage.getItem('servora_cached_workspace');
+          const parsed = cached ? JSON.parse(cached) : {};
+          localStorage.setItem(
+            'servora_cached_workspace',
+            JSON.stringify({ ...parsed, user: session.user })
+          );
+        } catch {
+          // Ignore malformed cache
+        }
+
+        window.dispatchEvent(
+          new CustomEvent('servora:operator-switched', { detail: session.user })
+        );
+      }
+
+      setWorkspace((prev) => (prev ? { ...prev, user: session.user } : prev));
+      setIsGlobalPinOpen(false);
+      setIsGlobalSplashOpen(false);
+      setIsGlobalLocked(false);
+
+      startTransition(() => {
+        router.refresh();
+      });
+    },
+    [router]
+  );
+
   const userPerms = workspace?.user.permissions;
   const userRole = workspace?.user.role;
 
@@ -346,9 +524,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     );
   }
 
-  const handleLogout = () => {
+  const handleLogout = (preserveNext = false) => {
+    const nextPath =
+      preserveNext && typeof window !== 'undefined'
+        ? `?next=${encodeURIComponent(window.location.pathname + window.location.search)}`
+        : '';
     clearSessionStorage();
-    router.replace('/login');
+    router.replace(`/login${nextPath}`);
   };
 
   const handleSelectBranchNode = (b: BranchRecord) => {
@@ -464,13 +646,22 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const canViewBusiness = canAccessRoute('/settings/business', userPerms, userRole);
   const canViewHelp = canAccessRoute('/help', userPerms, userRole);
   const canViewNotifications = canAccessRoute('/notifications', userPerms, userRole);
+  const canConfigureSplashDisplay =
+    userRole === 'ADMIN' ||
+    userRole === 'SUPER_ADMIN' ||
+    Boolean(userPerms?.includes('*')) ||
+    Boolean(userPerms?.includes('menu.manage')) ||
+    Boolean(userPerms?.includes('settings.manage'));
+
+  const activeBranchObj = branches.find((b) => b.id === activeBranchId) || workspace?.branch || null;
+  const currencySymbol = workspace?.business.currency || 'KES';
 
   return (
     <div className="h-screen w-full flex bg-servora-pale text-servora-navy font-sans text-sm overflow-hidden">
       <Sidebar
         isMobileMenuOpen={isMobileMenuOpen}
         closeMobileMenu={closeMobileMenu}
-        handleLogout={handleLogout}
+        handleLogout={() => handleLogout(false)}
         allowedPermissions={userPerms}
         isCollapsed={isSidebarCollapsed}
         toggleCollapse={toggleSidebarCollapse}
@@ -518,6 +709,20 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 <ShoppingBag size={14} />
                 <span>Open POS</span>
               </Link>
+            )}
+
+            {/* Quick Lock Screen Button (available on all non-/pos dashboard pages) */}
+            {pathname !== '/pos' && (
+              <button
+                type="button"
+                onClick={lockWorkspaceToSplash}
+                title="Lock Screen & Show Featured Menu Splash"
+                aria-label="Lock Screen"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-100 hover:bg-servora-navy hover:text-white text-servora-navy rounded-xl text-xs font-bold transition-colors cursor-pointer"
+              >
+                <Lock size={13} />
+                <span className="hidden xl:inline">Lock</span>
+              </button>
             )}
 
             <div ref={branchRef} className="relative">
@@ -756,7 +961,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                   <div className="pt-1 border-t border-gray-100">
                     <button
                       type="button"
-                      onClick={handleLogout}
+                      onClick={() => handleLogout(false)}
                       className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
                     >
                       <LogOut size={14} />
@@ -831,6 +1036,55 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           )}
         </main>
       </div>
+
+      {/* GLOBAL INACTIVITY SPLASH SCREEN & PIN LOCK OVERLAYS (Inherited across all non-/pos dashboard pages) */}
+      {pathname !== '/pos' && (
+        <>
+          <PosIdleSplashLock
+            isOpen={isGlobalSplashOpen && !isGlobalPinOpen}
+            businessName={workspace?.business.name || 'Servora'}
+            branchId={activeBranchId}
+            branchName={activeBranchName}
+            currencySymbol={currencySymbol}
+            isRegisterOpen={true}
+            canConfigureDisplay={canConfigureSplashDisplay}
+            settings={globalSplashSettings}
+            items={globalSplashItems}
+            catalogOptions={[]}
+            onRequestUnlock={() => setIsGlobalPinOpen(true)}
+            onSettingsUpdated={() => loadGlobalLockContext(activeBranchId)}
+          />
+
+          <PosPinKioskOverlay
+            isOpen={isGlobalPinOpen}
+            isLocked={isGlobalLocked}
+            branchId={activeBranchId}
+            branchName={activeBranchName}
+            branchCode={activeBranchObj?.code}
+            businessName={workspace?.business.name}
+            terminalId={terminalId}
+            currentOperatorName={workspace?.user.fullName || workspace?.user.firstName}
+            currentOperatorRole={workspace?.user.role}
+            operators={globalOperators}
+            onClose={() => setIsGlobalPinOpen(false)}
+            onSwitched={handleGlobalOperatorUnlocked}
+          />
+
+          {/* Admin Email/Password Sign-In Fallback when Locked on Back-Office Pages */}
+          {isGlobalPinOpen && isGlobalLocked && (
+            <div className="fixed bottom-4 inset-x-0 z-[75] flex justify-center pointer-events-none px-4">
+              <button
+                type="button"
+                onClick={() => handleLogout(true)}
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 text-blue-100 border border-white/15 backdrop-blur-md text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <LogOut size={13} />
+                <span>Administrator? Sign in with Email &amp; Password</span>
+              </button>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

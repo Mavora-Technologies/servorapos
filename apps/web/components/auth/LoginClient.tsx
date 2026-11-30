@@ -11,6 +11,9 @@ import Link from 'next/link';
 import { fetchApi } from '@/lib/api';
 import { resolveSafeRedirectPath, isKioskOnlySession } from '@/lib/rbac';
 
+const TAB_SESSION_KEY = 'servora_tab_session_active';
+const POS_LOCK_STORAGE_KEY = 'servora_pos_terminal_locked';
+
 const loginSchema = z.object({
   email: z.string().trim().email('Please enter a valid email address'),
   password: z.string().min(1, 'Password is required'),
@@ -77,6 +80,8 @@ function getFriendlyErrorMessage(error: unknown): string {
 }
 
 function clearPreviousTerminalSession(): void {
+  if (typeof window === 'undefined') return;
+  sessionStorage.removeItem(TAB_SESSION_KEY);
   localStorage.removeItem('servora_token');
   localStorage.removeItem('token');
   localStorage.removeItem('servora_kiosk_mode');
@@ -85,6 +90,7 @@ function clearPreviousTerminalSession(): void {
   localStorage.removeItem('servora_active_branch_name');
   localStorage.removeItem('servora_cached_workspace');
   localStorage.removeItem('servora_cached_branches');
+  localStorage.removeItem(POS_LOCK_STORAGE_KEY);
 }
 
 export default function LoginClient() {
@@ -106,10 +112,19 @@ export default function LoginClient() {
     mode: 'onBlur',
   });
 
-  // If an operator or kiosk station is already signed in, route directly to the authorized workspace
+  // Only resume an existing session if this tab has an active session sentinel or is a dedicated kiosk terminal.
+  // If the tab/browser was closed, purge the leftover token and require a fresh sign-in.
   useEffect(() => {
     const existingToken = localStorage.getItem('servora_token');
     if (!existingToken) return;
+
+    const isKiosk = localStorage.getItem('servora_kiosk_mode') === 'true';
+    const hasActiveTabSession = sessionStorage.getItem(TAB_SESSION_KEY) === '1';
+
+    if (!hasActiveTabSession && !isKiosk) {
+      clearPreviousTerminalSession();
+      return;
+    }
 
     let cancelled = false;
 
@@ -120,9 +135,10 @@ export default function LoginClient() {
 
         if (meRes?.data?.user) {
           localStorage.setItem('servora_cached_workspace', JSON.stringify(meRes.data));
+          sessionStorage.setItem(TAB_SESSION_KEY, '1');
 
           const kioskAccount =
-            localStorage.getItem('servora_kiosk_mode') === 'true' ||
+            isKiosk ||
             isKioskOnlySession(meRes.data.user.permissions, meRes.data.user.role);
 
           if (kioskAccount) {
@@ -159,7 +175,7 @@ export default function LoginClient() {
     setServerError(null);
 
     try {
-      // Clear any previous operator's cached workspace, kiosk flag, and branch context
+      // Clear any previous operator's cached workspace, kiosk flag, lock flag, and branch context
       clearPreviousTerminalSession();
 
       const result = (await fetchApi('/api/v1/auth/login', {
@@ -176,6 +192,7 @@ export default function LoginClient() {
       }
 
       localStorage.setItem('servora_token', token);
+      sessionStorage.setItem(TAB_SESSION_KEY, '1');
 
       // Hydrate authoritative live RBAC permissions & default branch before routing
       let userRole = result.data?.user?.role;
