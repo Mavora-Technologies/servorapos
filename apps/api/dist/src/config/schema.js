@@ -2,7 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.mpesaC2bCallbacks = exports.drawerSessions = exports.cashDrawers = exports.refunds = exports.mpesaTransactions = exports.bankStatementLines = exports.bankStatements = exports.payments = exports.cashierShifts = exports.deliveryAssignments = exports.transferFleetDispatches = exports.logisticsVehicles = exports.logisticsFleet = exports.stockTransferItems = exports.stockTransfers = exports.stockCountItems = exports.stockCounts = exports.stockMovements = exports.orderItems = exports.orders = exports.waitlistEntries = exports.reservations = exports.restaurantTables = exports.diningAreas = exports.wasteLogs = exports.warehouseLocations = exports.inventoryBatches = exports.unitConversions = exports.inventoryBranchStock = exports.inventoryItems = exports.supplierReturnItems = exports.supplierReturns = exports.supplierInvoiceItems = exports.supplierInvoices = exports.goodsReceivedItems = exports.goodsReceivedNotes = exports.purchaseOrderItems = exports.purchaseOrders = exports.purchaseRequestItems = exports.purchaseRequests = exports.suppliers = exports.menuModifiers = exports.menuItems = exports.menuCategories = exports.userBranchMemberships = exports.roles = exports.users = exports.branches = exports.tenants = exports.userRoleEnum = void 0;
 exports.tenantSubscriptions = exports.billingPaymentMethods = exports.subscriptionPlans = exports.deviceEnrollmentTokens = exports.posDevices = exports.offlineSyncBatches = exports.offlineSettings = exports.auditLogs = exports.orderIntegrationLogs = exports.orderIntegrations = exports.messagingLogs = exports.messagingTemplates = exports.messagingIntegrations = exports.paymentWebhookLogs = exports.paymentIntegrations = exports.kitchenGlobalSettings = exports.kitchenStations = exports.networkPrinters = exports.receiptTemplates = exports.serviceModels = exports.taxCodes = exports.tenantFinancialSettings = exports.commissionLedgerEntries = exports.commissionPayoutRuns = exports.commissionPlans = exports.staffPerformanceReviews = exports.cashierAssignments = exports.shiftHandovers = exports.attendanceRecords = exports.workSchedules = exports.shiftTemplates = exports.warehouseBins = exports.warehouseZones = exports.notifications = exports.recipeIngredients = exports.recipes = exports.menuItemModifierGroups = exports.menuItemAvailability = exports.itemPricingRules = exports.comboBundleItems = exports.comboBundles = exports.modifierOptions = exports.modifierGroups = exports.orderItemsRelations = exports.ordersRelations = exports.menuItemsRelations = exports.menuCategoriesRelations = exports.branchesRelations = exports.tenantsRelations = exports.fiscalInvoices = void 0;
-exports.financialAdjustments = exports.expenses = exports.expenseCategories = exports.workflowExecutionLogs = exports.workflowRules = exports.menuEngineeringSnapshots = exports.predictiveInventoryReplenishments = exports.hourlyForecastIntervals = exports.demandForecastSnapshots = exports.aiAssistantMessages = exports.aiAssistantSessions = exports.promotionalDiscounts = exports.marketingTemplates = exports.campaignRecipientsLog = exports.marketingCampaigns = exports.customerFeedback = exports.loyaltyPointTransactions = exports.loyaltyTransactionsLedger = exports.loyaltyRewardsCatalog = exports.customerLoyaltyProfiles = exports.loyaltyTiers = exports.customerInteractions = exports.customers = exports.reportSchedules = exports.reportExecutions = exports.reportDefinitions = exports.knowledgeBaseArticles = exports.supportTicketMessages = exports.supportTickets = exports.userSessions = exports.securitySettings = exports.billingInvoices = void 0;
+exports.posPinLockouts = exports.posDisplaySettings = exports.financialAdjustments = exports.expenses = exports.expenseCategories = exports.workflowExecutionLogs = exports.workflowRules = exports.menuEngineeringSnapshots = exports.predictiveInventoryReplenishments = exports.hourlyForecastIntervals = exports.demandForecastSnapshots = exports.aiAssistantMessages = exports.aiAssistantSessions = exports.promotionalDiscounts = exports.marketingTemplates = exports.campaignRecipientsLog = exports.marketingCampaigns = exports.customerFeedback = exports.loyaltyPointTransactions = exports.loyaltyTransactionsLedger = exports.loyaltyRewardsCatalog = exports.customerLoyaltyProfiles = exports.loyaltyTiers = exports.customerInteractions = exports.customers = exports.reportSchedules = exports.reportExecutions = exports.reportDefinitions = exports.knowledgeBaseArticles = exports.supportTicketMessages = exports.supportTickets = exports.userSessions = exports.securitySettings = exports.billingInvoices = void 0;
 const pg_core_1 = require("drizzle-orm/pg-core");
 const drizzle_orm_1 = require("drizzle-orm");
 /**
@@ -3614,4 +3614,74 @@ exports.financialAdjustments = (0, pg_core_1.pgTable)('financial_adjustments', {
     (0, pg_core_1.index)('fin_adj_tenant_status_idx').on(t.tenantId, t.status),
     (0, pg_core_1.index)('fin_adj_tenant_type_idx').on(t.tenantId, t.adjustmentType),
     (0, pg_core_1.index)('fin_adj_tenant_created_idx').on(t.tenantId, t.createdAt),
+]);
+// ============================================================================
+// POS IDLE SPLASH SCREEN & LOCK DISPLAY CONFIGURATION (OPS / MERCHANDISING)
+// ============================================================================
+exports.posDisplaySettings = (0, pg_core_1.pgTable)('pos_display_settings', {
+    id: (0, pg_core_1.serial)('id').primaryKey(),
+    tenantId: (0, pg_core_1.integer)('tenant_id')
+        .references(() => exports.tenants.id, { onDelete: 'cascade' })
+        .notNull(),
+    branchId: (0, pg_core_1.integer)('branch_id').references(() => exports.branches.id, { onDelete: 'cascade' }), // Nullable = tenant-wide default
+    displayMode: (0, pg_core_1.varchar)('display_mode', { length: 30 }).default('TOP_SELLERS').notNull(), // 'TOP_SELLERS' | 'CUSTOM_CURATED' | 'HYBRID'
+    inactivityTimeoutSeconds: (0, pg_core_1.integer)('inactivity_timeout_seconds').default(180).notNull(), // 0 = disabled, default 3 mins
+    slideIntervalSeconds: (0, pg_core_1.integer)('slide_interval_seconds').default(6).notNull(),
+    showPrices: (0, pg_core_1.boolean)('show_prices').default(true).notNull(),
+    headline: (0, pg_core_1.varchar)('headline', { length: 160 }),
+    subheadline: (0, pg_core_1.varchar)('subheadline', { length: 255 }),
+    curatedMenuItemIds: (0, pg_core_1.jsonb)('curated_menu_item_ids').$type().default([]).notNull(),
+    updatedByUserId: (0, pg_core_1.integer)('updated_by_user_id').references(() => exports.users.id, {
+        onDelete: 'set null',
+    }),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true })
+        .defaultNow()
+        .$onUpdate(() => new Date())
+        .notNull(),
+}, (t) => [
+    (0, pg_core_1.uniqueIndex)('pos_display_tenant_branch_idx')
+        .on(t.tenantId, t.branchId)
+        .where((0, drizzle_orm_1.sql) `${t.branchId} IS NOT NULL`),
+    (0, pg_core_1.uniqueIndex)('pos_display_tenant_default_idx')
+        .on(t.tenantId)
+        .where((0, drizzle_orm_1.sql) `${t.branchId} IS NULL`),
+    (0, pg_core_1.index)('pos_display_tenant_idx').on(t.tenantId),
+]);
+// ============================================================================
+// POS PIN AUTHENTICATION ATTEMPTS & LOCKOUT STATE (SEC / POS)
+// ============================================================================
+exports.posPinLockouts = (0, pg_core_1.pgTable)('pos_pin_lockouts', {
+    id: (0, pg_core_1.serial)('id').primaryKey(),
+    tenantId: (0, pg_core_1.integer)('tenant_id')
+        .references(() => exports.tenants.id, { onDelete: 'cascade' })
+        .notNull(),
+    branchId: (0, pg_core_1.integer)('branch_id')
+        .references(() => exports.branches.id, { onDelete: 'cascade' })
+        .notNull(),
+    scopeType: (0, pg_core_1.varchar)('scope_type', { length: 30 }).notNull(), // 'USER_BRANCH' | 'TERMINAL_BRANCH'
+    userId: (0, pg_core_1.integer)('user_id').references(() => exports.users.id, { onDelete: 'cascade' }), // Required for USER_BRANCH, null for TERMINAL_BRANCH
+    terminalId: (0, pg_core_1.varchar)('terminal_id', { length: 100 }).default('DEFAULT').notNull(),
+    consecutiveFailures: (0, pg_core_1.integer)('consecutive_failures').default(0).notNull(),
+    lockoutCount: (0, pg_core_1.integer)('lockout_count').default(0).notNull(), // Tracks repeated lockouts for progressive cooldowns
+    lockedUntil: (0, pg_core_1.timestamp)('locked_until', { withTimezone: true }),
+    lastFailedAt: (0, pg_core_1.timestamp)('last_failed_at', { withTimezone: true }),
+    lastUnlockedByUserId: (0, pg_core_1.integer)('last_unlocked_by_user_id').references(() => exports.users.id, {
+        onDelete: 'set null',
+    }),
+    lastUnlockedAt: (0, pg_core_1.timestamp)('last_unlocked_at', { withTimezone: true }),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true })
+        .defaultNow()
+        .$onUpdate(() => new Date())
+        .notNull(),
+}, (t) => [
+    (0, pg_core_1.uniqueIndex)('pos_pin_lockouts_user_scope_idx')
+        .on(t.tenantId, t.branchId, t.userId)
+        .where((0, drizzle_orm_1.sql) `${t.scopeType} = 'USER_BRANCH' AND ${t.userId} IS NOT NULL`),
+    (0, pg_core_1.uniqueIndex)('pos_pin_lockouts_terminal_scope_idx')
+        .on(t.tenantId, t.branchId, t.terminalId)
+        .where((0, drizzle_orm_1.sql) `${t.scopeType} = 'TERMINAL_BRANCH'`),
+    (0, pg_core_1.index)('pos_pin_lockouts_tenant_branch_idx').on(t.tenantId, t.branchId),
+    (0, pg_core_1.index)('pos_pin_lockouts_locked_until_idx').on(t.lockedUntil),
 ]);

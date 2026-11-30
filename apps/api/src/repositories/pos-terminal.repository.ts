@@ -10,7 +10,10 @@ import {
   isNull,
   isNotNull,
   inArray,
+  gte,
 } from 'drizzle-orm';
+import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'crypto';
+import { promisify } from 'util';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { db } from '../config/db';
@@ -36,15 +39,20 @@ import {
   recipes,
   recipeIngredients,
   orders,
+  orderItems,
   stockMovements,
   users,
   userBranchMemberships,
   auditLogs,
+  posDisplaySettings,
+  posPinLockouts,
 } from '../config/schema';
 import {
   getEffectiveUserPermissions,
   getUserAuthorizedBranches,
 } from '../services/role.service';
+import { buildOptimizedCloudinaryUrl } from '../utils/cloudinary';
+import type { UpsertPosDisplaySettingsInput } from '../validators/pos-terminal.validator';
 
 export interface StockRequirementLine {
   inventoryItemId: number;
@@ -105,12 +113,130 @@ export interface ActiveRegisterResolution {
   reason?: string;
 }
 
+export interface PosSplashMenuItemDTO {
+  id: number;
+  name: string;
+  category: string;
+  description: string | null;
+  price: number;
+  imageUrl: string | null;
+  imageHeroUrl: string | null;
+  unitsSold30d: number;
+  badge: 'TOP_SELLER' | 'FEATURED' | 'MENU_HIGHLIGHT';
+  rank: number;
+}
+
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-// In-memory failed PIN rate limiter (tenantId:branchId:target -> { count, lockedUntil })
-const pinAttemptTracker = new Map<string, { count: number; lockedUntil: number }>();
-const MAX_PIN_ATTEMPTS = 5;
-const LOCKOUT_MS = 5 * 60 * 1000;
+const scryptAsync = promisify(scryptCallback);
+
+// Configurable POS PIN Security Policy (overridable via environment variables)
+export const POS_PIN_SECURITY_POLICY = {
+  maxConsecutiveFailures: Math.max(1, Number(process.env.POS_PIN_MAX_ATTEMPTS) || 3),
+  initialCooldownMinutes: Math.max(1, Number(process.env.POS_PIN_COOLDOWN_MINUTES) || 15),
+  maxCooldownMinutes: Math.max(15, Number(process.env.POS_PIN_MAX_COOLDOWN_MINUTES) || 120),
+  terminalMaxFailures: Math.max(3, Number(process.env.POS_TERMINAL_MAX_ATTEMPTS) || 9),
+  terminalCooldownMinutes: Math.max(1, Number(process.env.POS_TERMINAL_COOLDOWN_MINUTES) || 15),
+};
+
+const PRIVILEGED_ROLES_EXCLUDED_FROM_POS_PIN = new Set([
+  'SUPER_ADMIN',
+  'ADMIN',
+  'SYSTEM_ADMIN',
+]);
+
+export type PosPinErrorCode =
+  | 'INVALID_PIN'
+  | 'ACCOUNT_LOCKED'
+  | 'TERMINAL_LOCKED'
+  | 'ACCESS_UNAVAILABLE';
+
+export class PosPinAuthError extends Error {
+  public readonly statusCode: number;
+  public readonly code: PosPinErrorCode;
+  public readonly attemptsRemaining?: number;
+  public readonly lockedUntil?: string;
+  public readonly retryAfterSeconds?: number;
+
+  constructor(params: {
+    message: string;
+    statusCode: number;
+    code: PosPinErrorCode;
+    attemptsRemaining?: number;
+    lockedUntil?: string;
+    retryAfterSeconds?: number;
+  }) {
+    super(params.message);
+    this.name = 'PosPinAuthError';
+    this.statusCode = params.statusCode;
+    this.code = params.code;
+    this.attemptsRemaining = params.attemptsRemaining;
+    this.lockedUntil = params.lockedUntil;
+    this.retryAfterSeconds = params.retryAfterSeconds;
+  }
+}
+
+/**
+ * Memory-hard scrypt PIN hashing (N=16384, r=8, p=1) with 16-byte random salt.
+ */
+async function hashPosPinSecure(pin: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(pin, salt, 32)) as Buffer;
+  return `scrypt$16384$8$1$${salt}$${derived.toString('hex')}`;
+}
+
+/**
+ * Constant-time PIN verification supporting both scrypt hashes and legacy bcrypt hashes.
+ */
+async function verifyPosPinSecure(pin: string, storedHash: string): Promise<boolean> {
+  if (storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 6) return false;
+    const salt = parts[4];
+    const expectedHex = parts[5];
+    const derived = (await scryptAsync(pin, salt, 32)) as Buffer;
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expectedBuf.length) return false;
+    return timingSafeEqual(derived, expectedBuf);
+  }
+
+  // Legacy bcryptjs hash compatibility during 4-digit -> 6-digit migration
+  if (
+    storedHash.startsWith('$2a$') ||
+    storedHash.startsWith('$2b$') ||
+    storedHash.startsWith('$2y$')
+  ) {
+    return bcrypt.compare(pin, storedHash);
+  }
+
+  return false;
+}
+
+function isEligiblePosOperator(role: string, effectivePermissions: string[]): boolean {
+  const normalizedRole = role.trim().toUpperCase();
+  // Never expose or authenticate unrestricted admin accounts via ordinary POS PIN flow
+  if (
+    PRIVILEGED_ROLES_EXCLUDED_FROM_POS_PIN.has(normalizedRole) ||
+    effectivePermissions.includes('*')
+  ) {
+    return false;
+  }
+  return (
+    effectivePermissions.includes('pos.access') ||
+    effectivePermissions.includes('pos.checkout')
+  );
+}
+
+function computeProgressiveCooldownMinutes(lockoutCountAfterIncrement: number): number {
+  const base = POS_PIN_SECURITY_POLICY.initialCooldownMinutes;
+  const multiplier = Math.pow(2, Math.max(0, lockoutCountAfterIncrement - 1));
+  return Math.min(POS_PIN_SECURITY_POLICY.maxCooldownMinutes, base * multiplier);
+}
+
+function formatCooldownMessage(remainingSeconds: number): string {
+  const mins = Math.max(1, Math.ceil(remainingSeconds / 60));
+  return `Too many failed attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'}.`;
+}
 
 export const getPosTerminalContext = async (
   tenantId: number,
@@ -1473,8 +1599,9 @@ export const syncPostOrderStockAndAvailability = async (params: {
 };
 
 /**
- * Lists active staff cleared for the terminal's branch who have a POS PIN configured.
- * Never returns passwordHash or pinHash.
+ * Lists active non-privileged staff explicitly authorized for POS operations
+ * at the selected branch who have a POS PIN configured.
+ * Excludes SUPER_ADMIN / ADMIN / wildcard roles. Never returns passwordHash or pinHash.
  */
 export const listBranchKioskOperators = async (tenantId: number, branchId: number) => {
   const memberSubquery = db
@@ -1488,7 +1615,7 @@ export const listBranchKioskOperators = async (tenantId: number, branchId: numbe
       )
     );
 
-  const rows = await db
+  const candidateRows = await db
     .select({
       id: users.id,
       firstName: users.firstName,
@@ -1502,75 +1629,190 @@ export const listBranchKioskOperators = async (tenantId: number, branchId: numbe
         eq(users.tenantId, tenantId),
         eq(users.isActive, true),
         isNotNull(users.pinHash),
-        or(
-          inArray(users.role, ['ADMIN', 'SUPER_ADMIN']),
-          eq(users.defaultBranchId, branchId),
-          inArray(users.id, memberSubquery)
-        )
+        or(eq(users.defaultBranchId, branchId), inArray(users.id, memberSubquery))
       )
     )
     .orderBy(asc(users.firstName), asc(users.lastName));
 
-  return rows.map((u) => ({
-    id: u.id,
-    firstName: u.firstName,
-    lastName: u.lastName,
-    fullName: `${u.firstName} ${u.lastName}`.trim(),
-    role: u.role,
-  }));
+  const eligibleOperators: Array<{
+    id: number;
+    firstName: string;
+    lastName: string;
+    fullName: string;
+    role: string;
+  }> = [];
+
+  for (const u of candidateRows) {
+    if (PRIVILEGED_ROLES_EXCLUDED_FROM_POS_PIN.has(u.role.trim().toUpperCase())) {
+      continue;
+    }
+    const perms = await getEffectiveUserPermissions(tenantId, u.id, u.role, branchId);
+    if (!isEligiblePosOperator(u.role, perms)) {
+      continue;
+    }
+    eligibleOperators.push({
+      id: u.id,
+      firstName: u.firstName,
+      lastName: u.lastName,
+      fullName: `${u.firstName} ${u.lastName}`.trim(),
+      role: u.role,
+    });
+  }
+
+  return eligibleOperators;
 };
 
 /**
- * Verifies a waiter/cashier POS PIN, enforces branch clearance & RBAC,
- * signs a fresh authoritative JWT for that operator, and writes a sanitized audit log.
+ * Strict, server-enforced POS PIN authentication against an explicitly selected staff profile.
+ * - Rejects missing userId (no PIN-only auto-identification).
+ * - Enforces DB-persisted 3-attempt user lockout + terminal-level rate limiting.
+ * - Rejects inactive, cross-branch, and unrestricted administrator accounts.
+ * - Writes comprehensive, PIN-free security audit logs.
  */
 export const authenticatePosPinSwitch = async (params: {
   tenantId: number;
   branchId: number;
+  targetUserId: number;
   pin: string;
-  targetUserId?: number;
   previousUserId: number;
+  terminalId?: string | null;
   ipAddress?: string | null;
+  requestId?: string | null;
 }) => {
-  const { tenantId, branchId, pin, targetUserId, previousUserId, ipAddress } = params;
-  const throttleKey = `${tenantId}:${branchId}:${targetUserId ?? 'DIRECT'}`;
-  const now = Date.now();
-  const tracker = pinAttemptTracker.get(throttleKey);
+  const {
+    tenantId,
+    branchId,
+    targetUserId,
+    pin,
+    previousUserId,
+    ipAddress,
+    requestId,
+  } = params;
+  const normalizedTerminalId = (params.terminalId || ipAddress || 'DEFAULT').slice(0, 100);
+  const now = new Date();
 
-  if (tracker && tracker.lockedUntil > now) {
-    const minsLeft = Math.ceil((tracker.lockedUntil - now) / 60000);
-    throw new Error(
-      `Terminal PIN temporarily locked after ${MAX_PIN_ATTEMPTS} failed attempts. Try again in ${minsLeft} minute(s).`
-    );
-  }
+  const recordTerminalFailure = async () => {
+    await db.transaction(async (tx) => {
+      const [termRow] = await tx
+        .select()
+        .from(posPinLockouts)
+        .where(
+          and(
+            eq(posPinLockouts.tenantId, tenantId),
+            eq(posPinLockouts.branchId, branchId),
+            eq(posPinLockouts.scopeType, 'TERMINAL_BRANCH'),
+            eq(posPinLockouts.terminalId, normalizedTerminalId)
+          )
+        )
+        .for('update')
+        .limit(1);
 
-  const memberSubquery = db
-    .select({ userId: userBranchMemberships.userId })
-    .from(userBranchMemberships)
+      const nextFailures = (termRow?.consecutiveFailures ?? 0) + 1;
+      const reachedLimit = nextFailures >= POS_PIN_SECURITY_POLICY.terminalMaxFailures;
+      const nextLockoutCount = reachedLimit
+        ? (termRow?.lockoutCount ?? 0) + 1
+        : termRow?.lockoutCount ?? 0;
+      const lockedUntil = reachedLimit
+        ? new Date(now.getTime() + POS_PIN_SECURITY_POLICY.terminalCooldownMinutes * 60 * 1000)
+        : null;
+
+      if (termRow) {
+        await tx
+          .update(posPinLockouts)
+          .set({
+            consecutiveFailures: reachedLimit ? 0 : nextFailures,
+            lockoutCount: nextLockoutCount,
+            lockedUntil,
+            lastFailedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(posPinLockouts.id, termRow.id));
+      } else {
+        await tx.insert(posPinLockouts).values({
+          tenantId,
+          branchId,
+          scopeType: 'TERMINAL_BRANCH',
+          userId: null,
+          terminalId: normalizedTerminalId,
+          consecutiveFailures: reachedLimit ? 0 : nextFailures,
+          lockoutCount: nextLockoutCount,
+          lockedUntil,
+          lastFailedAt: now,
+        });
+      }
+
+      if (reachedLimit && lockedUntil) {
+        await tx.insert(auditLogs).values({
+          tenantId,
+          branchId,
+          userId: previousUserId,
+          action: 'POS_TERMINAL_LOCKED',
+          module: 'AUTH',
+          entityType: 'pos_pin_lockouts',
+          entityId: normalizedTerminalId,
+          reason: `POS terminal temporarily blocked after ${POS_PIN_SECURITY_POLICY.terminalMaxFailures} consecutive failed PIN attempts across profiles`,
+          newValues: {
+            terminalId: normalizedTerminalId,
+            lockedUntil: lockedUntil.toISOString(),
+            requestId: requestId ?? null,
+          },
+          ipAddress: ipAddress ?? null,
+        });
+      }
+    });
+  };
+
+  // 1. Check Terminal-Level Lockout first (blocks profile-switching brute force)
+  const [terminalLock] = await db
+    .select()
+    .from(posPinLockouts)
     .where(
       and(
-        eq(userBranchMemberships.tenantId, tenantId),
-        eq(userBranchMemberships.branchId, branchId),
-        eq(userBranchMemberships.isActive, true)
+        eq(posPinLockouts.tenantId, tenantId),
+        eq(posPinLockouts.branchId, branchId),
+        eq(posPinLockouts.scopeType, 'TERMINAL_BRANCH'),
+        eq(posPinLockouts.terminalId, normalizedTerminalId)
       )
-    );
+    )
+    .limit(1);
 
-  const candidateConditions = [
-    eq(users.tenantId, tenantId),
-    eq(users.isActive, true),
-    isNotNull(users.pinHash),
-    or(
-      inArray(users.role, ['ADMIN', 'SUPER_ADMIN']),
-      eq(users.defaultBranchId, branchId),
-      inArray(users.id, memberSubquery)
-    ),
-  ];
+  if (terminalLock?.lockedUntil) {
+    if (terminalLock.lockedUntil > now) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((terminalLock.lockedUntil.getTime() - now.getTime()) / 1000)
+      );
+      throw new PosPinAuthError({
+        message: formatCooldownMessage(retryAfterSeconds),
+        statusCode: 429,
+        code: 'TERMINAL_LOCKED',
+        attemptsRemaining: 0,
+        lockedUntil: terminalLock.lockedUntil.toISOString(),
+        retryAfterSeconds,
+      });
+    } else {
+      await db
+        .update(posPinLockouts)
+        .set({ lockedUntil: null, consecutiveFailures: 0, updatedAt: now })
+        .where(eq(posPinLockouts.id, terminalLock.id));
 
-  if (targetUserId) {
-    candidateConditions.push(eq(users.id, targetUserId));
+      await db.insert(auditLogs).values({
+        tenantId,
+        branchId,
+        userId: previousUserId,
+        action: 'POS_PIN_COOLDOWN_EXPIRED',
+        module: 'AUTH',
+        entityType: 'pos_pin_lockouts',
+        entityId: normalizedTerminalId,
+        reason: 'Terminal PIN cooldown window expired',
+        newValues: { scopeType: 'TERMINAL_BRANCH', requestId: requestId ?? null },
+        ipAddress: ipAddress ?? null,
+      });
+    }
   }
 
-  const candidates = await db
+  // 2. Fetch the exact selected staff account within this tenant (never scan other users)
+  const [targetUser] = await db
     .select({
       id: users.id,
       tenantId: users.tenantId,
@@ -1578,70 +1820,273 @@ export const authenticatePosPinSwitch = async (params: {
       lastName: users.lastName,
       email: users.email,
       role: users.role,
+      isActive: users.isActive,
       defaultBranchId: users.defaultBranchId,
       pinHash: users.pinHash,
     })
     .from(users)
-    .where(and(...candidateConditions));
+    .where(and(eq(users.id, targetUserId), eq(users.tenantId, tenantId)))
+    .limit(1);
 
-  let matchedUser: (typeof candidates)[number] | null = null;
-
-  for (const candidate of candidates) {
-    if (!candidate.pinHash) continue;
-    const isMatch = await bcrypt.compare(pin, candidate.pinHash);
-    if (isMatch) {
-      matchedUser = candidate;
-      break;
-    }
-  }
-
-  if (!matchedUser) {
-    const nextCount = (tracker?.count ?? 0) + 1;
-    pinAttemptTracker.set(throttleKey, {
-      count: nextCount,
-      lockedUntil: nextCount >= MAX_PIN_ATTEMPTS ? now + LOCKOUT_MS : 0,
-    });
-
+  if (!targetUser || !targetUser.isActive || !targetUser.pinHash) {
+    await recordTerminalFailure();
     await db.insert(auditLogs).values({
       tenantId,
       branchId,
       userId: previousUserId,
-      action: 'POS_PIN_SWITCH_FAILED',
+      action: 'POS_PIN_UNAUTHORIZED_ACCOUNT',
       module: 'AUTH',
       entityType: 'pos_terminal_session',
-      entityId: String(targetUserId ?? branchId),
-      reason: `Invalid POS PIN attempt (${nextCount}/${MAX_PIN_ATTEMPTS})`,
+      entityId: String(targetUserId),
+      reason: 'POS PIN attempt against nonexistent, inactive, or unconfigured account',
+      newValues: { terminalId: normalizedTerminalId, requestId: requestId ?? null },
       ipAddress: ipAddress ?? null,
     });
 
-    throw new Error('Invalid POS PIN or operator is not cleared for this branch.');
+    throw new PosPinAuthError({
+      message: 'Your POS access is currently unavailable. Contact your supervisor.',
+      statusCode: 403,
+      code: 'ACCESS_UNAVAILABLE',
+    });
   }
 
-  pinAttemptTracker.delete(throttleKey);
-
+  // 3. Enforce Branch Clearance & Explicit Non-Privileged POS Eligibility
   const allowedBranches = await getUserAuthorizedBranches(
     tenantId,
-    matchedUser.id,
-    matchedUser.role
+    targetUser.id,
+    targetUser.role
   );
-  if (allowedBranches !== 'ALL' && !allowedBranches.includes(branchId)) {
-    throw new Error('Operator does not have branch clearance for this outlet.');
-  }
+  const hasBranchAccess =
+    allowedBranches === 'ALL' || allowedBranches.includes(branchId);
 
   const effectivePermissions = await getEffectiveUserPermissions(
     tenantId,
-    matchedUser.id,
-    matchedUser.role,
+    targetUser.id,
+    targetUser.role,
     branchId
   );
 
+  if (!hasBranchAccess) {
+    await recordTerminalFailure();
+    await db.insert(auditLogs).values({
+      tenantId,
+      branchId,
+      userId: targetUser.id,
+      action: 'POS_PIN_UNAUTHORIZED_BRANCH',
+      module: 'AUTH',
+      entityType: 'pos_terminal_session',
+      entityId: String(targetUser.id),
+      reason: 'POS PIN attempt for branch outside employee clearance',
+      newValues: { terminalId: normalizedTerminalId, requestId: requestId ?? null },
+      ipAddress: ipAddress ?? null,
+    });
+
+    throw new PosPinAuthError({
+      message: 'Your POS access is currently unavailable. Contact your supervisor.',
+      statusCode: 403,
+      code: 'ACCESS_UNAVAILABLE',
+    });
+  }
+
+  if (!isEligiblePosOperator(targetUser.role, effectivePermissions)) {
+    await recordTerminalFailure();
+    await db.insert(auditLogs).values({
+      tenantId,
+      branchId,
+      userId: targetUser.id,
+      action: 'POS_PIN_PRIVILEGED_OR_UNAUTHORIZED_DENIED',
+      module: 'AUTH',
+      entityType: 'pos_terminal_session',
+      entityId: String(targetUser.id),
+      reason: 'Account is not authorized for ordinary POS PIN authentication',
+      newValues: { terminalId: normalizedTerminalId, requestId: requestId ?? null },
+      ipAddress: ipAddress ?? null,
+    });
+
+    throw new PosPinAuthError({
+      message: 'Your POS access is currently unavailable. Contact your supervisor.',
+      statusCode: 403,
+      code: 'ACCESS_UNAVAILABLE',
+    });
+  }
+
+  // 4. Check User + Branch Lockout State
+  const [userLock] = await db
+    .select()
+    .from(posPinLockouts)
+    .where(
+      and(
+        eq(posPinLockouts.tenantId, tenantId),
+        eq(posPinLockouts.branchId, branchId),
+        eq(posPinLockouts.scopeType, 'USER_BRANCH'),
+        eq(posPinLockouts.userId, targetUser.id)
+      )
+    )
+    .limit(1);
+
+  if (userLock?.lockedUntil) {
+    if (userLock.lockedUntil > now) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((userLock.lockedUntil.getTime() - now.getTime()) / 1000)
+      );
+      throw new PosPinAuthError({
+        message: formatCooldownMessage(retryAfterSeconds),
+        statusCode: 429,
+        code: 'ACCOUNT_LOCKED',
+        attemptsRemaining: 0,
+        lockedUntil: userLock.lockedUntil.toISOString(),
+        retryAfterSeconds,
+      });
+    } else {
+      await db
+        .update(posPinLockouts)
+        .set({ lockedUntil: null, consecutiveFailures: 0, updatedAt: now })
+        .where(eq(posPinLockouts.id, userLock.id));
+
+      await db.insert(auditLogs).values({
+        tenantId,
+        branchId,
+        userId: targetUser.id,
+        action: 'POS_PIN_COOLDOWN_EXPIRED',
+        module: 'AUTH',
+        entityType: 'pos_pin_lockouts',
+        entityId: String(targetUser.id),
+        reason: 'Staff POS PIN cooldown window expired',
+        newValues: {
+          scopeType: 'USER_BRANCH',
+          terminalId: normalizedTerminalId,
+          requestId: requestId ?? null,
+        },
+        ipAddress: ipAddress ?? null,
+      });
+    }
+  }
+
+  // 5. Verify PIN against this exact user's hash
+  const isPinValid = await verifyPosPinSecure(pin, targetUser.pinHash);
+
+  if (!isPinValid) {
+    const failureOutcome = await db.transaction(async (tx) => {
+      const [lockedUserRow] = await tx
+        .select()
+        .from(posPinLockouts)
+        .where(
+          and(
+            eq(posPinLockouts.tenantId, tenantId),
+            eq(posPinLockouts.branchId, branchId),
+            eq(posPinLockouts.scopeType, 'USER_BRANCH'),
+            eq(posPinLockouts.userId, targetUser.id)
+          )
+        )
+        .for('update')
+        .limit(1);
+
+      const nextFailures = (lockedUserRow?.consecutiveFailures ?? 0) + 1;
+      const maxAttempts = POS_PIN_SECURITY_POLICY.maxConsecutiveFailures;
+      const triggeredLockout = nextFailures >= maxAttempts;
+      const nextLockoutCount = triggeredLockout
+        ? (lockedUserRow?.lockoutCount ?? 0) + 1
+        : lockedUserRow?.lockoutCount ?? 0;
+
+      const cooldownMinutes = triggeredLockout
+        ? computeProgressiveCooldownMinutes(nextLockoutCount)
+        : 0;
+      const lockedUntil = triggeredLockout
+        ? new Date(now.getTime() + cooldownMinutes * 60 * 1000)
+        : null;
+
+      if (lockedUserRow) {
+        await tx
+          .update(posPinLockouts)
+          .set({
+            terminalId: normalizedTerminalId,
+            consecutiveFailures: nextFailures,
+            lockoutCount: nextLockoutCount,
+            lockedUntil,
+            lastFailedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(posPinLockouts.id, lockedUserRow.id));
+      } else {
+        await tx.insert(posPinLockouts).values({
+          tenantId,
+          branchId,
+          scopeType: 'USER_BRANCH',
+          userId: targetUser.id,
+          terminalId: normalizedTerminalId,
+          consecutiveFailures: nextFailures,
+          lockoutCount: nextLockoutCount,
+          lockedUntil,
+          lastFailedAt: now,
+        });
+      }
+
+      await tx.insert(auditLogs).values({
+        tenantId,
+        branchId,
+        userId: targetUser.id,
+        action: triggeredLockout ? 'POS_PIN_ACCOUNT_LOCKED' : 'POS_PIN_SWITCH_FAILED',
+        module: 'AUTH',
+        entityType: 'pos_terminal_session',
+        entityId: String(targetUser.id),
+        reason: triggeredLockout
+          ? `Account locked for ${cooldownMinutes}m after ${nextFailures}/${maxAttempts} consecutive failed POS PIN attempts`
+          : `Invalid POS PIN attempt (${nextFailures}/${maxAttempts})`,
+        newValues: {
+          terminalId: normalizedTerminalId,
+          attemptCount: nextFailures,
+          maxAttempts,
+          lockedUntil: lockedUntil ? lockedUntil.toISOString() : null,
+          requestId: requestId ?? null,
+        },
+        ipAddress: ipAddress ?? null,
+      });
+
+      return {
+        nextFailures,
+        attemptsRemaining: Math.max(0, maxAttempts - nextFailures),
+        triggeredLockout,
+        lockedUntil,
+        cooldownMinutes,
+      };
+    });
+
+    await recordTerminalFailure();
+
+    if (failureOutcome.triggeredLockout && failureOutcome.lockedUntil) {
+      const retryAfterSeconds = failureOutcome.cooldownMinutes * 60;
+      throw new PosPinAuthError({
+        message: formatCooldownMessage(retryAfterSeconds),
+        statusCode: 429,
+        code: 'ACCOUNT_LOCKED',
+        attemptsRemaining: 0,
+        lockedUntil: failureOutcome.lockedUntil.toISOString(),
+        retryAfterSeconds,
+      });
+    }
+
+    const message =
+      failureOutcome.attemptsRemaining === 1
+        ? 'Incorrect PIN. One attempt remaining.'
+        : 'Incorrect PIN. Please try again.';
+
+    throw new PosPinAuthError({
+      message,
+      statusCode: 401,
+      code: 'INVALID_PIN',
+      attemptsRemaining: failureOutcome.attemptsRemaining,
+    });
+  }
+
+  // 6. Successful Authentication: Reset consecutive failures & issue scoped POS JWT
   const secret = process.env.JWT_SECRET || 'servora-super-secret-key-2026';
   const token = jwt.sign(
     {
-      userId: matchedUser.id,
-      tenantId: matchedUser.tenantId,
-      role: matchedUser.role,
-      email: matchedUser.email,
+      userId: targetUser.id,
+      tenantId: targetUser.tenantId,
+      role: targetUser.role,
+      email: targetUser.email,
       defaultBranchId: branchId,
     },
     secret,
@@ -1650,19 +2095,55 @@ export const authenticatePosPinSwitch = async (params: {
 
   await Promise.all([
     db
+      .update(posPinLockouts)
+      .set({
+        consecutiveFailures: 0,
+        lockoutCount: 0,
+        lockedUntil: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(posPinLockouts.tenantId, tenantId),
+          eq(posPinLockouts.branchId, branchId),
+          eq(posPinLockouts.scopeType, 'USER_BRANCH'),
+          eq(posPinLockouts.userId, targetUser.id)
+        )
+      ),
+    db
+      .update(posPinLockouts)
+      .set({
+        consecutiveFailures: 0,
+        lockedUntil: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(posPinLockouts.tenantId, tenantId),
+          eq(posPinLockouts.branchId, branchId),
+          eq(posPinLockouts.scopeType, 'TERMINAL_BRANCH'),
+          eq(posPinLockouts.terminalId, normalizedTerminalId)
+        )
+      ),
+    db
       .update(users)
-      .set({ lastLoginAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(users.id, matchedUser.id), eq(users.tenantId, tenantId))),
+      .set({ lastLoginAt: now, updatedAt: now })
+      .where(and(eq(users.id, targetUser.id), eq(users.tenantId, tenantId))),
     db.insert(auditLogs).values({
       tenantId,
       branchId,
-      userId: matchedUser.id,
+      userId: targetUser.id,
       action: 'POS_OPERATOR_PIN_SWITCH',
       module: 'AUTH',
       entityType: 'pos_terminal_session',
-      entityId: String(matchedUser.id),
-      reason: `Operator switched on POS terminal (previous userId: ${previousUserId})`,
-      newValues: { operatorId: matchedUser.id, role: matchedUser.role, branchId },
+      entityId: String(targetUser.id),
+      reason: `Operator authenticated on POS terminal (previous userId: ${previousUserId})`,
+      newValues: {
+        operatorId: targetUser.id,
+        branchId,
+        terminalId: normalizedTerminalId,
+        requestId: requestId ?? null,
+      },
       ipAddress: ipAddress ?? null,
     }),
   ]);
@@ -1670,12 +2151,12 @@ export const authenticatePosPinSwitch = async (params: {
   return {
     token,
     user: {
-      id: matchedUser.id,
-      firstName: matchedUser.firstName,
-      lastName: matchedUser.lastName,
-      fullName: `${matchedUser.firstName} ${matchedUser.lastName}`.trim(),
-      email: matchedUser.email,
-      role: matchedUser.role,
+      id: targetUser.id,
+      firstName: targetUser.firstName,
+      lastName: targetUser.lastName,
+      fullName: `${targetUser.firstName} ${targetUser.lastName}`.trim(),
+      email: targetUser.email,
+      role: targetUser.role,
       defaultBranchId: branchId,
       permissions: effectivePermissions,
     },
@@ -1683,8 +2164,84 @@ export const authenticatePosPinSwitch = async (params: {
 };
 
 /**
- * Assigns or resets a unique 4–6 digit POS PIN for an active tenant employee.
- * Enforces PIN uniqueness across the tenant so direct PIN-only login is unambiguous.
+ * Supervisor-assisted unlock for a locked staff account or POS terminal.
+ */
+export const unlockPosPinLockout = async (params: {
+  tenantId: number;
+  branchId: number;
+  supervisorUserId: number;
+  targetUserId?: number;
+  terminalId?: string;
+  reason: string;
+  ipAddress?: string | null;
+}) => {
+  const { tenantId, branchId, supervisorUserId, targetUserId, terminalId, reason, ipAddress } =
+    params;
+  const now = new Date();
+
+  return await db.transaction(async (tx) => {
+    if (targetUserId) {
+      await tx
+        .update(posPinLockouts)
+        .set({
+          consecutiveFailures: 0,
+          lockoutCount: 0,
+          lockedUntil: null,
+          lastUnlockedByUserId: supervisorUserId,
+          lastUnlockedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(posPinLockouts.tenantId, tenantId),
+            eq(posPinLockouts.branchId, branchId),
+            eq(posPinLockouts.scopeType, 'USER_BRANCH'),
+            eq(posPinLockouts.userId, targetUserId)
+          )
+        );
+    }
+
+    if (terminalId) {
+      await tx
+        .update(posPinLockouts)
+        .set({
+          consecutiveFailures: 0,
+          lockoutCount: 0,
+          lockedUntil: null,
+          lastUnlockedByUserId: supervisorUserId,
+          lastUnlockedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(posPinLockouts.tenantId, tenantId),
+            eq(posPinLockouts.branchId, branchId),
+            eq(posPinLockouts.scopeType, 'TERMINAL_BRANCH'),
+            eq(posPinLockouts.terminalId, terminalId)
+          )
+        );
+    }
+
+    await tx.insert(auditLogs).values({
+      tenantId,
+      branchId,
+      userId: supervisorUserId,
+      action: 'POS_PIN_SUPERVISOR_UNLOCK',
+      module: 'AUTH',
+      entityType: 'pos_pin_lockouts',
+      entityId: String(targetUserId ?? terminalId ?? branchId),
+      reason,
+      newValues: { targetUserId: targetUserId ?? null, terminalId: terminalId ?? null },
+      ipAddress: ipAddress ?? null,
+    });
+
+    return { unlocked: true };
+  });
+};
+
+/**
+ * Assigns or resets a 6-digit POS PIN using memory-hard scrypt hashing
+ * and clears any active PIN lockout for that employee.
  */
 export const assignStaffPosPinTransaction = async (params: {
   tenantId: number;
@@ -1712,32 +2269,32 @@ export const assignStaffPosPinTransaction = async (params: {
       throw new Error('Staff member not found or inactive.');
     }
 
-    const existingPinHolders = await tx
-      .select({ id: users.id, pinHash: users.pinHash })
-      .from(users)
-      .where(
-        and(
-          eq(users.tenantId, tenantId),
-          eq(users.isActive, true),
-          isNotNull(users.pinHash)
-        )
-      );
-
-    for (const holder of existingPinHolders) {
-      if (holder.id === targetUserId || !holder.pinHash) continue;
-      if (await bcrypt.compare(pin, holder.pinHash)) {
-        throw new Error(
-          'This POS PIN is already assigned to another active staff member. Choose a unique PIN.'
-        );
-      }
-    }
-
-    const pinHash = await bcrypt.hash(pin, 10);
+    const pinHash = await hashPosPinSecure(pin);
+    const now = new Date();
 
     await tx
       .update(users)
-      .set({ pinHash, updatedAt: new Date() })
+      .set({ pinHash, updatedAt: now })
       .where(and(eq(users.id, targetUserId), eq(users.tenantId, tenantId)));
+
+    // Reset any stale lockout state when an administrator resets the employee's PIN
+    await tx
+      .update(posPinLockouts)
+      .set({
+        consecutiveFailures: 0,
+        lockoutCount: 0,
+        lockedUntil: null,
+        lastUnlockedByUserId: actorUserId,
+        lastUnlockedAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(posPinLockouts.tenantId, tenantId),
+          eq(posPinLockouts.scopeType, 'USER_BRANCH'),
+          eq(posPinLockouts.userId, targetUserId)
+        )
+      );
 
     await tx.insert(auditLogs).values({
       tenantId,
@@ -1756,5 +2313,298 @@ export const assignStaffPosPinTransaction = async (params: {
       fullName: `${target.firstName} ${target.lastName}`.trim(),
       pinConfigured: true,
     };
+  });
+};
+
+/**
+ * Resolves the POS Idle Splash / Lock Screen configuration and up to 5 live,
+ * available, non-86'd menu items (Top 5 Sold, Custom Curated, or Hybrid).
+ * Zero synthetic data or auto-seeding on SELECT.
+ */
+export const getPosSplashDisplayData = async (
+  tenantId: number,
+  branchId?: number | null
+) => {
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+  const settingsRows = await db
+    .select()
+    .from(posDisplaySettings)
+    .where(
+      and(
+        eq(posDisplaySettings.tenantId, tenantId),
+        branchId
+          ? or(eq(posDisplaySettings.branchId, branchId), isNull(posDisplaySettings.branchId))
+          : isNull(posDisplaySettings.branchId)
+      )
+    );
+
+  // Prefer branch-specific configuration over tenant-wide default
+  const resolvedSetting =
+    (branchId ? settingsRows.find((s) => s.branchId === branchId) : undefined) ??
+    settingsRows.find((s) => s.branchId === null) ??
+    null;
+
+  const settings = {
+    branchId: resolvedSetting?.branchId ?? branchId ?? null,
+    displayMode: (resolvedSetting?.displayMode ?? 'TOP_SELLERS') as
+      | 'TOP_SELLERS'
+      | 'CUSTOM_CURATED'
+      | 'HYBRID',
+    inactivityTimeoutSeconds: resolvedSetting?.inactivityTimeoutSeconds ?? 180,
+    slideIntervalSeconds: resolvedSetting?.slideIntervalSeconds ?? 6,
+    showPrices: resolvedSetting?.showPrices ?? true,
+    headline: resolvedSetting?.headline ?? null,
+    subheadline: resolvedSetting?.subheadline ?? null,
+    curatedMenuItemIds: Array.isArray(resolvedSetting?.curatedMenuItemIds)
+      ? resolvedSetting.curatedMenuItemIds
+      : [],
+  };
+
+  // Fetch available menu items, 86'd flags, and 30-day sales leaderboard concurrently
+  const [availableMenuRows, unavailableRows, salesRankRows] = await Promise.all([
+    db
+      .select({
+        id: menuItems.id,
+        name: menuItems.name,
+        description: menuItems.description,
+        price: menuItems.price,
+        imageUrl: menuItems.imageUrl,
+        categoryName: menuCategories.name,
+      })
+      .from(menuItems)
+      .innerJoin(
+        menuCategories,
+        and(eq(menuItems.categoryId, menuCategories.id), eq(menuCategories.tenantId, tenantId))
+      )
+      .where(
+        and(
+          eq(menuItems.tenantId, tenantId),
+          eq(menuItems.isAvailable, true),
+          eq(menuCategories.isActive, true),
+          branchId
+            ? or(eq(menuItems.branchId, branchId), isNull(menuItems.branchId))
+            : undefined
+        )
+      )
+      .orderBy(asc(menuItems.name)),
+
+    db
+      .select({
+        menuItemId: menuItemAvailability.menuItemId,
+        is86ed: menuItemAvailability.is86ed,
+        remainingCount: menuItemAvailability.remainingCount,
+      })
+      .from(menuItemAvailability)
+      .where(
+        and(
+          eq(menuItemAvailability.tenantId, tenantId),
+          branchId
+            ? or(
+                eq(menuItemAvailability.branchId, branchId),
+                isNull(menuItemAvailability.branchId)
+              )
+            : isNull(menuItemAvailability.branchId)
+        )
+      ),
+
+    db
+      .select({
+        menuItemId: orderItems.menuItemId,
+        unitsSold: sql<number>`COALESCE(SUM(CAST(${orderItems.quantity} AS NUMERIC)), 0)::int`,
+        grossRevenue: sql<number>`COALESCE(SUM(CAST(${orderItems.totalPrice} AS NUMERIC)), 0)::numeric`,
+      })
+      .from(orderItems)
+      .innerJoin(orders, eq(orderItems.orderId, orders.id))
+      .where(
+        and(
+          eq(orders.tenantId, tenantId),
+          sql`UPPER(${orders.status}) != 'CANCELLED'`,
+          sql`UPPER(${orders.paymentStatus}) != 'REFUNDED'`,
+          gte(orders.createdAt, thirtyDaysAgo),
+          branchId ? eq(orders.branchId, branchId) : undefined
+        )
+      )
+      .groupBy(orderItems.menuItemId)
+      .orderBy(desc(sql`COALESCE(SUM(CAST(${orderItems.totalPrice} AS NUMERIC)), 0)`))
+      .limit(20),
+  ]);
+
+  const blockedIds = new Set<number>();
+  for (const row of unavailableRows) {
+    if (row.is86ed || (row.remainingCount !== null && row.remainingCount <= 0)) {
+      blockedIds.add(row.menuItemId);
+    }
+  }
+
+  const liveMenuById = new Map(
+    availableMenuRows
+      .filter((m) => !blockedIds.has(m.id))
+      .map((m) => [m.id, m])
+  );
+
+  const unitsSoldById = new Map<number, number>(
+    salesRankRows.map((r) => [r.menuItemId, Number(r.unitsSold || 0)])
+  );
+
+  const toDto = (
+    item: (typeof availableMenuRows)[number],
+    badge: PosSplashMenuItemDTO['badge'],
+    rank: number
+  ): PosSplashMenuItemDTO => ({
+    id: item.id,
+    name: item.name,
+    category: item.categoryName,
+    description: item.description,
+    price: Number(item.price) || 0,
+    imageUrl: item.imageUrl,
+    imageHeroUrl: buildOptimizedCloudinaryUrl(item.imageUrl, 1200, 900),
+    unitsSold30d: unitsSoldById.get(item.id) ?? 0,
+    badge,
+    rank,
+  });
+
+  const selected: PosSplashMenuItemDTO[] = [];
+  const addedIds = new Set<number>();
+  const MAX_SLIDES = 5;
+
+  // 1. Add Manager-Curated Items first for CUSTOM_CURATED or HYBRID
+  if (settings.displayMode === 'CUSTOM_CURATED' || settings.displayMode === 'HYBRID') {
+    for (const id of settings.curatedMenuItemIds) {
+      if (selected.length >= MAX_SLIDES) break;
+      const item = liveMenuById.get(id);
+      if (item && !addedIds.has(id)) {
+        addedIds.add(id);
+        selected.push(toDto(item, 'FEATURED', selected.length + 1));
+      }
+    }
+  }
+
+  // 2. Add Live Top Sellers for TOP_SELLERS or HYBRID backfill
+  if (settings.displayMode === 'TOP_SELLERS' || settings.displayMode === 'HYBRID') {
+    for (const rankRow of salesRankRows) {
+      if (selected.length >= MAX_SLIDES) break;
+      const item = liveMenuById.get(rankRow.menuItemId);
+      if (item && !addedIds.has(item.id) && Number(rankRow.unitsSold) > 0) {
+        addedIds.add(item.id);
+        selected.push(toDto(item, 'TOP_SELLER', selected.length + 1));
+      }
+    }
+  }
+
+  // 3. For brand-new tenants with < 5 historical orders, backfill from real available catalog (preferring items with images)
+  if (settings.displayMode !== 'CUSTOM_CURATED' && selected.length < MAX_SLIDES) {
+    const remainingCatalog = Array.from(liveMenuById.values())
+      .filter((m) => !addedIds.has(m.id))
+      .sort((a, b) => Number(Boolean(b.imageUrl)) - Number(Boolean(a.imageUrl)));
+
+    for (const item of remainingCatalog) {
+      if (selected.length >= MAX_SLIDES) break;
+      addedIds.add(item.id);
+      selected.push(toDto(item, 'MENU_HIGHLIGHT', selected.length + 1));
+    }
+  }
+
+  return {
+    settings,
+    items: selected,
+  };
+};
+
+/**
+ * Upserts tenant-wide or branch-specific POS Idle Splash / Lock Screen configuration.
+ * Validates tenant ownership of all curated menu item IDs and writes an audit log.
+ */
+export const upsertPosDisplaySettingsRecord = async (
+  tenantId: number,
+  actorUserId: number,
+  input: UpsertPosDisplaySettingsInput
+) => {
+  return await db.transaction(async (tx) => {
+    const targetBranchId = input.branchId ?? null;
+    const uniqueCuratedIds = Array.from(new Set(input.curatedMenuItemIds || []));
+
+    if (uniqueCuratedIds.length > 0) {
+      const validItems = await tx
+        .select({ id: menuItems.id })
+        .from(menuItems)
+        .where(
+          and(eq(menuItems.tenantId, tenantId), inArray(menuItems.id, uniqueCuratedIds))
+        );
+
+      if (validItems.length !== uniqueCuratedIds.length) {
+        throw new Error(
+          'One or more selected featured menu items do not belong to this workspace.'
+        );
+      }
+    }
+
+    const [existing] = await tx
+      .select()
+      .from(posDisplaySettings)
+      .where(
+        and(
+          eq(posDisplaySettings.tenantId, tenantId),
+          targetBranchId !== null
+            ? eq(posDisplaySettings.branchId, targetBranchId)
+            : isNull(posDisplaySettings.branchId)
+        )
+      )
+      .limit(1);
+
+    let saved;
+    if (existing) {
+      const [updated] = await tx
+        .update(posDisplaySettings)
+        .set({
+          displayMode: input.displayMode,
+          inactivityTimeoutSeconds: input.inactivityTimeoutSeconds,
+          slideIntervalSeconds: input.slideIntervalSeconds,
+          showPrices: input.showPrices,
+          headline: input.headline ?? null,
+          subheadline: input.subheadline ?? null,
+          curatedMenuItemIds: uniqueCuratedIds,
+          updatedByUserId: actorUserId,
+          updatedAt: new Date(),
+        })
+        .where(eq(posDisplaySettings.id, existing.id))
+        .returning();
+      saved = updated;
+    } else {
+      const [created] = await tx
+        .insert(posDisplaySettings)
+        .values({
+          tenantId,
+          branchId: targetBranchId,
+          displayMode: input.displayMode,
+          inactivityTimeoutSeconds: input.inactivityTimeoutSeconds,
+          slideIntervalSeconds: input.slideIntervalSeconds,
+          showPrices: input.showPrices,
+          headline: input.headline ?? null,
+          subheadline: input.subheadline ?? null,
+          curatedMenuItemIds: uniqueCuratedIds,
+          updatedByUserId: actorUserId,
+        })
+        .returning();
+      saved = created;
+    }
+
+    await tx.insert(auditLogs).values({
+      tenantId,
+      branchId: targetBranchId,
+      userId: actorUserId,
+      action: 'POS_DISPLAY_SETTINGS_UPDATED',
+      module: 'POS',
+      entityType: 'pos_display_settings',
+      entityId: String(saved.id),
+      reason: `Updated POS splash screen (${saved.displayMode}, idle lock: ${saved.inactivityTimeoutSeconds}s)`,
+      newValues: {
+        displayMode: saved.displayMode,
+        inactivityTimeoutSeconds: saved.inactivityTimeoutSeconds,
+        curatedCount: uniqueCuratedIds.length,
+      },
+    });
+
+    return saved;
   });
 };

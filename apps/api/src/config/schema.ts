@@ -4460,3 +4460,85 @@ export const financialAdjustments = pgTable(
     index('fin_adj_tenant_created_idx').on(t.tenantId, t.createdAt),
   ]
 );
+
+// ============================================================================
+// POS IDLE SPLASH SCREEN & LOCK DISPLAY CONFIGURATION (OPS / MERCHANDISING)
+// ============================================================================
+
+export const posDisplaySettings = pgTable(
+  'pos_display_settings',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    branchId: integer('branch_id').references(() => branches.id, { onDelete: 'cascade' }), // Nullable = tenant-wide default
+    displayMode: varchar('display_mode', { length: 30 }).default('TOP_SELLERS').notNull(), // 'TOP_SELLERS' | 'CUSTOM_CURATED' | 'HYBRID'
+    inactivityTimeoutSeconds: integer('inactivity_timeout_seconds').default(180).notNull(), // 0 = disabled, default 3 mins
+    slideIntervalSeconds: integer('slide_interval_seconds').default(6).notNull(),
+    showPrices: boolean('show_prices').default(true).notNull(),
+    headline: varchar('headline', { length: 160 }),
+    subheadline: varchar('subheadline', { length: 255 }),
+    curatedMenuItemIds: jsonb('curated_menu_item_ids').$type<number[]>().default([]).notNull(),
+    updatedByUserId: integer('updated_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex('pos_display_tenant_branch_idx')
+      .on(t.tenantId, t.branchId)
+      .where(sql`${t.branchId} IS NOT NULL`),
+    uniqueIndex('pos_display_tenant_default_idx')
+      .on(t.tenantId)
+      .where(sql`${t.branchId} IS NULL`),
+    index('pos_display_tenant_idx').on(t.tenantId),
+  ]
+);
+
+// ============================================================================
+// POS PIN AUTHENTICATION ATTEMPTS & LOCKOUT STATE (SEC / POS)
+// ============================================================================
+
+export const posPinLockouts = pgTable(
+  'pos_pin_lockouts',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    branchId: integer('branch_id')
+      .references(() => branches.id, { onDelete: 'cascade' })
+      .notNull(),
+    scopeType: varchar('scope_type', { length: 30 }).notNull(), // 'USER_BRANCH' | 'TERMINAL_BRANCH'
+    userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }), // Required for USER_BRANCH, null for TERMINAL_BRANCH
+    terminalId: varchar('terminal_id', { length: 100 }).default('DEFAULT').notNull(),
+    consecutiveFailures: integer('consecutive_failures').default(0).notNull(),
+    lockoutCount: integer('lockout_count').default(0).notNull(), // Tracks repeated lockouts for progressive cooldowns
+    lockedUntil: timestamp('locked_until', { withTimezone: true }),
+    lastFailedAt: timestamp('last_failed_at', { withTimezone: true }),
+    lastUnlockedByUserId: integer('last_unlocked_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    lastUnlockedAt: timestamp('last_unlocked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex('pos_pin_lockouts_user_scope_idx')
+      .on(t.tenantId, t.branchId, t.userId)
+      .where(sql`${t.scopeType} = 'USER_BRANCH' AND ${t.userId} IS NOT NULL`),
+    uniqueIndex('pos_pin_lockouts_terminal_scope_idx')
+      .on(t.tenantId, t.branchId, t.terminalId)
+      .where(sql`${t.scopeType} = 'TERMINAL_BRANCH'`),
+    index('pos_pin_lockouts_tenant_branch_idx').on(t.tenantId, t.branchId),
+    index('pos_pin_lockouts_locked_until_idx').on(t.lockedUntil),
+  ]
+);

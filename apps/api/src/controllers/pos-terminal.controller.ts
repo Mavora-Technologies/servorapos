@@ -2,6 +2,7 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import * as posRepo from '../repositories/pos-terminal.repository';
+import { PosPinAuthError } from '../repositories/pos-terminal.repository';
 import { getUserAuthorizedBranches } from '../services/role.service';
 import {
   posBootstrapQuerySchema,
@@ -10,6 +11,8 @@ import {
   posValidateStockSchema,
   posPinSwitchSchema,
   assignStaffPosPinSchema,
+  unlockPosPinLockoutSchema,
+  upsertPosDisplaySettingsSchema,
 } from '../validators/pos-terminal.validator';
 
 export const getPosContext = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -229,18 +232,36 @@ export const postPosPinSwitch = async (req: AuthRequest, res: Response): Promise
     if (!parsed.success) {
       res.status(400).json({
         status: 'error',
-        message: parsed.error.issues[0]?.message || 'Invalid PIN payload',
+        code: 'VALIDATION_ERROR',
+        message:
+          parsed.error.issues[0]?.message ||
+          'Select your staff profile and enter a valid PIN.',
       });
       return;
     }
 
+    const terminalHeader = req.headers['x-pos-terminal-id'];
+    const terminalId =
+      parsed.data.terminalId ||
+      (typeof terminalHeader === 'string' && terminalHeader.trim()
+        ? terminalHeader.trim()
+        : null);
+
+    const requestIdHeader = req.headers['x-request-id'];
+    const requestId =
+      typeof requestIdHeader === 'string' && requestIdHeader.trim()
+        ? requestIdHeader.trim()
+        : null;
+
     const session = await posRepo.authenticatePosPinSwitch({
       tenantId,
       branchId: parsed.data.branchId,
-      pin: parsed.data.pin,
       targetUserId: parsed.data.userId,
+      pin: parsed.data.pin,
       previousUserId,
+      terminalId,
       ipAddress: req.ip || null,
+      requestId,
     });
 
     res.status(200).json({
@@ -249,8 +270,73 @@ export const postPosPinSwitch = async (req: AuthRequest, res: Response): Promise
       message: `Switched active POS operator to ${session.user.fullName}.`,
     });
   } catch (error: unknown) {
+    if (error instanceof PosPinAuthError) {
+      if (error.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      }
+      res.status(error.statusCode).json({
+        status: 'error',
+        code: error.code,
+        message: error.message,
+        attemptsRemaining: error.attemptsRemaining,
+        lockedUntil: error.lockedUntil,
+        retryAfterSeconds: error.retryAfterSeconds,
+      });
+      return;
+    }
+
     const message = error instanceof Error ? error.message : 'POS PIN authentication failed';
-    res.status(401).json({ status: 'error', message });
+    res.status(401).json({ status: 'error', code: 'INVALID_PIN', message });
+  }
+};
+
+export const postUnlockPinLockout = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const tenantId = req.user?.tenantId;
+    const supervisorUserId = req.user?.userId;
+    const role = req.user?.role;
+
+    if (!tenantId || !supervisorUserId || !role) {
+      res.status(401).json({ status: 'error', message: 'Unauthorized session' });
+      return;
+    }
+
+    const parsed = unlockPosPinLockoutSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        status: 'error',
+        message: parsed.error.issues[0]?.message || 'Invalid unlock payload',
+      });
+      return;
+    }
+
+    const authorized = await getUserAuthorizedBranches(tenantId, supervisorUserId, role);
+    if (authorized !== 'ALL' && !authorized.includes(parsed.data.branchId)) {
+      res.status(403).json({
+        status: 'error',
+        message: 'You are not authorized to manage POS lockouts for the selected branch.',
+      });
+      return;
+    }
+
+    const result = await posRepo.unlockPosPinLockout({
+      tenantId,
+      branchId: parsed.data.branchId,
+      supervisorUserId,
+      targetUserId: parsed.data.userId,
+      terminalId: parsed.data.terminalId,
+      reason: parsed.data.reason,
+      ipAddress: req.ip || null,
+    });
+
+    res.status(200).json({
+      status: 'success',
+      data: result,
+      message: 'POS PIN lockout cleared by supervisor.',
+    });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : 'Failed to clear PIN lockout';
+    res.status(400).json({ status: 'error', message });
   }
 };
 
@@ -277,7 +363,7 @@ export const putStaffPosPin = async (req: AuthRequest, res: Response): Promise<v
     if (!parsed.success) {
       res.status(400).json({
         status: 'error',
-        message: parsed.error.issues[0]?.message || 'PIN must be 4 to 6 numeric digits',
+        message: parsed.error.issues[0]?.message || 'New POS PIN must be exactly 6 numeric digits',
       });
       return;
     }
@@ -297,6 +383,71 @@ export const putStaffPosPin = async (req: AuthRequest, res: Response): Promise<v
     });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Failed to assign POS PIN';
+    res.status(400).json({ status: 'error', message });
+  }
+};
+
+export const getPosSplashDisplay = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const tenantId = req.user?.tenantId;
+    const userId = req.user?.userId;
+    const role = req.user?.role;
+
+    if (!tenantId || !userId || !role) {
+      res.status(401).json({ status: 'error', message: 'Unauthorized session' });
+      return;
+    }
+
+    const parsed = posBootstrapQuerySchema.safeParse(req.query);
+    const branchId = parsed.success
+      ? (parsed.data.branchId ?? req.user?.defaultBranchId ?? null)
+      : (req.user?.defaultBranchId ?? null);
+
+    if (branchId) {
+      const authorized = await getUserAuthorizedBranches(tenantId, userId, role);
+      if (authorized !== 'ALL' && !authorized.includes(branchId)) {
+        res.status(403).json({ status: 'error', message: 'Unauthorized branch scope' });
+        return;
+      }
+    }
+
+    const data = await posRepo.getPosSplashDisplayData(tenantId, branchId);
+    res.status(200).json({ status: 'success', data });
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error ? error.message : 'Failed to load POS splash display';
+    res.status(500).json({ status: 'error', message });
+  }
+};
+
+export const putPosDisplaySettings = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const tenantId = req.user?.tenantId;
+    const userId = req.user?.userId;
+
+    if (!tenantId || !userId) {
+      res.status(401).json({ status: 'error', message: 'Unauthorized session' });
+      return;
+    }
+
+    const parsed = upsertPosDisplaySettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        status: 'error',
+        message: parsed.error.issues[0]?.message || 'Invalid display settings payload',
+      });
+      return;
+    }
+
+    const saved = await posRepo.upsertPosDisplaySettingsRecord(tenantId, userId, parsed.data);
+    res.status(200).json({
+      status: 'success',
+      data: saved,
+      message: 'POS splash & idle lock screen configuration saved.',
+    });
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error ? error.message : 'Failed to save POS display settings';
     res.status(400).json({ status: 'error', message });
   }
 };

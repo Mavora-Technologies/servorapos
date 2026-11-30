@@ -65,6 +65,10 @@ import PosPinKioskOverlay, {
   type KioskOperatorOption,
   type SwitchedOperatorSession,
 } from '@/components/pos/PosPinKioskOverlay';
+import PosIdleSplashLock, {
+  type PosDisplaySettingsDTO,
+  type PosSplashMenuItem,
+} from '@/components/pos/PosIdleSplashLock';
 
 interface UserProfile {
   id: number;
@@ -344,6 +348,8 @@ type PaymentMethod = 'Cash' | 'M-Pesa' | 'Card' | 'Split';
 type MobileTab = 'menu' | 'cart';
 
 const COMBOS_CATEGORY_LABEL = 'Combos & Bundles';
+const POS_LOCK_STORAGE_KEY = 'servora_pos_terminal_locked';
+const POS_TERMINAL_ID_STORAGE_KEY = 'servora_pos_terminal_id';
 
 const SERVICE_MODEL_ICONS: Record<string, typeof Utensils> = {
   DINE_IN: Utensils,
@@ -548,12 +554,28 @@ export default function POSPage() {
   const [branches, setBranches] = useState<BranchProfile[]>([]);
   const [activeBranch, setActiveBranch] = useState<BranchProfile | null>(null);
 
-  // Shared Kiosk PIN Operator Switching & Dual-Token Lockout States
+  // Shared Kiosk PIN Operator Switching, Idle Splash Screen & Persistent Lockout States
+  const [terminalId, setTerminalId] = useState<string>('');
+  const [isLockStateHydrated, setIsLockStateHydrated] = useState(false);
   const [kioskOperators, setKioskOperators] = useState<KioskOperatorOption[]>([]);
   const [isPinKioskOpen, setIsPinKioskOpen] = useState(false);
+  const [isSplashLockOpen, setIsSplashLockOpen] = useState(false);
   const [isTerminalLocked, setIsTerminalLocked] = useState(false);
   const [autoLockAfterSale, setAutoLockAfterSale] = useState(false);
   const [isDedicatedKiosk, setIsDedicatedKiosk] = useState(false);
+
+  // Splash Screen Merchandising & Inactivity Lock Policy
+  const [splashSettings, setSplashSettings] = useState<PosDisplaySettingsDTO>({
+    branchId: null,
+    displayMode: 'TOP_SELLERS',
+    inactivityTimeoutSeconds: 180,
+    slideIntervalSeconds: 6,
+    showPrices: true,
+    headline: null,
+    subheadline: null,
+    curatedMenuItemIds: [],
+  });
+  const [splashItems, setSplashItems] = useState<PosSplashMenuItem[]>([]);
 
   // Live KDS "Food Ready at Pass" Alerts for Active Waiter/Cashier
   const [readyFoodAlerts, setReadyFoodAlerts] = useState<ReadyFoodNotification[]>([]);
@@ -647,14 +669,65 @@ export default function POSPage() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [completedOrder, setCompletedOrder] = useState<any | null>(null);
 
-  // Detect dedicated kiosk mode flag on mount
+  // Hydrate persistent terminal lock state, dedicated kiosk flag, and stable terminalId on mount.
+  // Prevents F5 / page reload from bypassing a locked POS terminal.
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const kioskFlag = localStorage.getItem('servora_kiosk_mode') === 'true';
-      setIsDedicatedKiosk(kioskFlag);
-      if (kioskFlag) {
-        setAutoLockAfterSale(true);
+    if (typeof window === 'undefined') return;
+
+    let storedTermId = localStorage.getItem(POS_TERMINAL_ID_STORAGE_KEY);
+    if (!storedTermId) {
+      storedTermId = `POS-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+      localStorage.setItem(POS_TERMINAL_ID_STORAGE_KEY, storedTermId);
+    }
+    setTerminalId(storedTermId);
+
+    const kioskFlag = localStorage.getItem('servora_kiosk_mode') === 'true';
+    const persistedLocked = localStorage.getItem(POS_LOCK_STORAGE_KEY) === 'true';
+
+    setIsDedicatedKiosk(kioskFlag);
+    if (kioskFlag) {
+      setAutoLockAfterSale(true);
+    }
+    if (persistedLocked) {
+      setIsTerminalLocked(true);
+      setIsPinKioskOpen(false);
+      setIsSplashLockOpen(true);
+    }
+    setIsLockStateHydrated(true);
+
+    // Sync lock state across multiple browser tabs on the same terminal
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key === POS_LOCK_STORAGE_KEY) {
+        const nowLocked = e.newValue === 'true';
+        if (nowLocked) {
+          setCart([]);
+          setReadyFoodAlerts([]);
+          setIsPaymentModalOpen(false);
+          setIsTerminalLocked(true);
+          setIsPinKioskOpen(false);
+          setIsSplashLockOpen(true);
+        }
       }
+    };
+
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, []);
+
+  // Load Splash / Lock Display Config & Top 5 / Curated Live Menu
+  const loadSplashDisplay = useCallback(async (branchId?: number | null) => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    try {
+      const q = branchId ? `?branchId=${branchId}` : '';
+      const res = await fetchApi(`/api/v1/pos/splash-display${q}`);
+      if (res?.data?.settings) {
+        setSplashSettings(res.data.settings);
+      }
+      if (Array.isArray(res?.data?.items)) {
+        setSplashItems(res.data.items);
+      }
+    } catch {
+      // Non-blocking fallback
     }
   }, []);
 
@@ -789,12 +862,16 @@ export default function POSPage() {
           if (resolvedUser) {
             setCurrentUser(resolvedUser);
 
-            // Auto-lock shared kiosk station whenever sitting on the idle station account (`pos.kiosk`)
+            // Auto-lock shared kiosk station to the visual Splash Screen when sitting on the idle station account (`pos.kiosk`)
             if (isKioskOnlySession(resolvedUser.permissions, resolvedUser.role)) {
+              if (typeof window !== 'undefined') {
+                localStorage.setItem(POS_LOCK_STORAGE_KEY, 'true');
+              }
               setIsDedicatedKiosk(true);
               setAutoLockAfterSale(true);
               setIsTerminalLocked(true);
-              setIsPinKioskOpen(true);
+              setIsPinKioskOpen(false);
+              setIsSplashLockOpen(true);
             }
           }
         }
@@ -856,6 +933,8 @@ export default function POSPage() {
               }
             })
             .catch(() => {});
+
+          void loadSplashDisplay(resolvedActiveBranch.id);
         } else {
           setKioskOperators([]);
         }
@@ -1028,7 +1107,7 @@ export default function POSPage() {
         }
       }
     },
-    [hydrateFromSnapshot]
+    [hydrateFromSnapshot, loadSplashDisplay]
   );
 
   useEffect(() => {
@@ -1074,9 +1153,12 @@ export default function POSPage() {
     }
   }, []);
 
-  // Dual-Token Lock: Reverts active Bearer token back to the powerless Kiosk Station JWT
-  const lockTerminalToKioskPin = useCallback(() => {
+  // Dual-Token + Persistent Lock: Persists lock flag to survive page reloads,
+  // reverts active Bearer token to the powerless Kiosk Station JWT if present,
+  // and launches the rotating featured menu Splash Lock Screen.
+  const lockTerminalToSplash = useCallback(() => {
     if (typeof window !== 'undefined') {
+      localStorage.setItem(POS_LOCK_STORAGE_KEY, 'true');
       const stationToken = localStorage.getItem('servora_kiosk_station_token');
       if (stationToken) {
         localStorage.setItem('servora_token', stationToken);
@@ -1088,15 +1170,62 @@ export default function POSPage() {
     setOrderDiscountPercent(0);
     setAppliedPromo(null);
     setSelectedReward(null);
+    setCustomizingItem(null);
     setIsPaymentModalOpen(false);
     setIsTerminalLocked(true);
-    setIsPinKioskOpen(true);
+    setIsPinKioskOpen(false);
+    setIsSplashLockOpen(true);
   }, []);
 
-  // Authoritative PIN Kiosk Operator Session Swap
+  // Inactivity Auto-Lock Timer (locks to rotating menu Splash Screen after configured idle timeout)
+  useEffect(() => {
+    const timeoutSec = splashSettings.inactivityTimeoutSeconds;
+    if (
+      !timeoutSec ||
+      timeoutSec <= 0 ||
+      isSplashLockOpen ||
+      isPinKioskOpen ||
+      !isOnline ||
+      isCheckingOut
+    ) {
+      return;
+    }
+
+    let idleTimer: ReturnType<typeof setTimeout>;
+    const resetIdleTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        lockTerminalToSplash();
+      }, timeoutSec * 1000);
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'wheel',
+    ];
+    activityEvents.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+    resetIdleTimer();
+
+    return () => {
+      clearTimeout(idleTimer);
+      activityEvents.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
+    };
+  }, [
+    splashSettings.inactivityTimeoutSeconds,
+    isSplashLockOpen,
+    isPinKioskOpen,
+    isOnline,
+    isCheckingOut,
+    lockTerminalToSplash,
+  ]);
+
+  // Authoritative PIN Kiosk Operator Session Swap — ONLY path that clears persistent lock
   const handleOperatorSwitched = useCallback(
     async (session: SwitchedOperatorSession) => {
       if (typeof window !== 'undefined') {
+        localStorage.removeItem(POS_LOCK_STORAGE_KEY);
         localStorage.setItem('servora_token', session.token);
 
         try {
@@ -1119,6 +1248,7 @@ export default function POSPage() {
       setReadyFoodAlerts([]);
       setOrderDiscountPercent(0);
       setIsPinKioskOpen(false);
+      setIsSplashLockOpen(false);
       setIsTerminalLocked(false);
       setOfflineSyncBanner(
         `Active POS operator switched to ${session.user.fullName} (${session.user.role}).`
@@ -1946,6 +2076,11 @@ export default function POSPage() {
     userPermissions.includes('settings.manage') ||
     userPermissions.includes('cash.reconcile');
 
+  const canConfigureSplashDisplay =
+    isWildcardAdmin ||
+    userPermissions.includes('menu.manage') ||
+    userPermissions.includes('settings.manage');
+
   // Enterprise Custody Rule: Sales require an OPEN cash drawer session AND an active branch shift
   const isSelectedDrawerOpen = Boolean(
     selectedDrawerObj &&
@@ -2490,6 +2625,14 @@ export default function POSPage() {
           : 'h-[calc(100dvh-5.5rem)] lg:h-[calc(100dvh-6.75rem)]'
       }`}
     >
+      {/* Prevent flash of unlocked POS before persistent lock state hydrates on reload */}
+      {!isLockStateHydrated && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[80] bg-[#041F56]"
+        />
+      )}
+
       {/* 1. ADAPTIVE COMPACT TERMINAL HEADER */}
       <div className="bg-white px-3 py-2 sm:px-4 sm:py-2.5 rounded-2xl border border-gray-200 shadow-xs shrink-0 w-full min-w-0">
         {/* Primary Compact Row (Always visible on all screen sizes, zero overflow) */}
@@ -2607,7 +2750,7 @@ export default function POSPage() {
               <button
                 type="button"
                 onClick={() => setAutoLockAfterSale((v) => !v)}
-                title="Auto-lock terminal to PIN keypad after each completed sale"
+                title="Auto-lock terminal to splash & PIN screen after each completed sale"
                 className={`hidden xl:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold border transition-colors cursor-pointer ${
                   autoLockAfterSale
                     ? 'bg-servora-navy text-white border-servora-navy'
@@ -2689,8 +2832,8 @@ export default function POSPage() {
             <button
               type="button"
               disabled={!isOnline}
-              onClick={lockTerminalToKioskPin}
-              title="Lock Terminal & Revert to PIN Screen"
+              onClick={lockTerminalToSplash}
+              title="Lock Terminal & Show Featured Menu Splash Screen"
               aria-label="Lock POS Terminal"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-servora-navy text-white rounded-xl hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-40 text-xs font-bold"
             >
@@ -4485,7 +4628,7 @@ export default function POSPage() {
                 onClick={() => {
                   setCompletedOrder(null);
                   if ((autoLockAfterSale || isDedicatedKiosk) && isOnline) {
-                    lockTerminalToKioskPin();
+                    lockTerminalToSplash();
                   }
                 }}
                 className="px-4 py-2.5 bg-gray-100 text-gray-700 text-xs font-bold rounded-xl hover:bg-gray-200 transition-all cursor-pointer"
@@ -4497,13 +4640,33 @@ export default function POSPage() {
         </div>
       )}
 
+      {/* FULL-SCREEN IDLE SPLASH & FEATURED MENU LOCK OVERLAY */}
+      <PosIdleSplashLock
+        isOpen={isSplashLockOpen && !isPinKioskOpen}
+        businessName={business?.name || 'Servora POS'}
+        branchId={activeBranch?.id ?? null}
+        branchName={activeBranch?.name || 'Main Outlet'}
+        currencySymbol={currencySymbol}
+        isRegisterOpen={isRegisterReadyForSales}
+        canConfigureDisplay={canConfigureSplashDisplay}
+        settings={splashSettings}
+        items={splashItems}
+        catalogOptions={menuItems}
+        onRequestUnlock={() => setIsPinKioskOpen(true)}
+        onSettingsUpdated={() => loadSplashDisplay(activeBranch?.id)}
+      />
+
       {/* SHARED WAITER / CASHIER PIN KIOSK OVERLAY */}
       <PosPinKioskOverlay
         isOpen={isPinKioskOpen}
         isLocked={isTerminalLocked}
         branchId={activeBranch?.id ?? null}
         branchName={activeBranch?.name || 'Main Outlet'}
+        branchCode={activeBranch?.code}
+        businessName={business?.name}
+        terminalId={terminalId}
         currentOperatorName={currentUser?.fullName || currentUser?.firstName}
+        currentOperatorRole={currentUser?.role}
         operators={kioskOperators}
         onClose={() => setIsPinKioskOpen(false)}
         onSwitched={handleOperatorSwitched}

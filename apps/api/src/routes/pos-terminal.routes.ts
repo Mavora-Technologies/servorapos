@@ -10,6 +10,9 @@ import {
   getKioskOperators,
   postPosPinSwitch,
   putStaffPosPin,
+  getPosSplashDisplay,
+  putPosDisplaySettings,
+  postUnlockPinLockout,
 } from '../controllers/pos-terminal.controller';
 
 const router = Router();
@@ -24,5 +27,19 @@ router.post('/validate-stock', postValidateStock);
 router.get('/kiosk-operators', getKioskOperators);
 router.post('/pin-switch', postPosPinSwitch);
 router.put('/staff/:userId/pin', requirePermission('staff.manage'), putStaffPosPin);
+
+// POS Idle Splash / Lock Screen & Merchandising Configuration
+router.get('/splash-display', getPosSplashDisplay);
+router.put(
+  '/display-settings',
+  requirePermission(['menu.manage', 'settings.manage']),
+  putPosDisplaySettings
+);
+
+router.post(
+  '/pin-lockouts/unlock',
+  requirePermission(['staff.manage', 'settings.manage']),
+  postUnlockPinLockout
+);
 
 export default router;

@@ -33,8 +33,9 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.putStaffPosPin = exports.postPosPinSwitch = exports.getKioskOperators = exports.postValidateStock = exports.postValidatePromo = exports.searchPosCustomers = exports.getPosContext = void 0;
+exports.putPosDisplaySettings = exports.getPosSplashDisplay = exports.putStaffPosPin = exports.postUnlockPinLockout = exports.postPosPinSwitch = exports.getKioskOperators = exports.postValidateStock = exports.postValidatePromo = exports.searchPosCustomers = exports.getPosContext = void 0;
 const posRepo = __importStar(require("../repositories/pos-terminal.repository"));
+const pos_terminal_repository_1 = require("../repositories/pos-terminal.repository");
 const role_service_1 = require("../services/role.service");
 const pos_terminal_validator_1 = require("../validators/pos-terminal.validator");
 const getPosContext = async (req, res) => {
@@ -215,17 +216,30 @@ const postPosPinSwitch = async (req, res) => {
         if (!parsed.success) {
             res.status(400).json({
                 status: 'error',
-                message: parsed.error.issues[0]?.message || 'Invalid PIN payload',
+                code: 'VALIDATION_ERROR',
+                message: parsed.error.issues[0]?.message ||
+                    'Select your staff profile and enter a valid PIN.',
             });
             return;
         }
+        const terminalHeader = req.headers['x-pos-terminal-id'];
+        const terminalId = parsed.data.terminalId ||
+            (typeof terminalHeader === 'string' && terminalHeader.trim()
+                ? terminalHeader.trim()
+                : null);
+        const requestIdHeader = req.headers['x-request-id'];
+        const requestId = typeof requestIdHeader === 'string' && requestIdHeader.trim()
+            ? requestIdHeader.trim()
+            : null;
         const session = await posRepo.authenticatePosPinSwitch({
             tenantId,
             branchId: parsed.data.branchId,
-            pin: parsed.data.pin,
             targetUserId: parsed.data.userId,
+            pin: parsed.data.pin,
             previousUserId,
+            terminalId,
             ipAddress: req.ip || null,
+            requestId,
         });
         res.status(200).json({
             status: 'success',
@@ -234,11 +248,71 @@ const postPosPinSwitch = async (req, res) => {
         });
     }
     catch (error) {
+        if (error instanceof pos_terminal_repository_1.PosPinAuthError) {
+            if (error.retryAfterSeconds) {
+                res.setHeader('Retry-After', String(error.retryAfterSeconds));
+            }
+            res.status(error.statusCode).json({
+                status: 'error',
+                code: error.code,
+                message: error.message,
+                attemptsRemaining: error.attemptsRemaining,
+                lockedUntil: error.lockedUntil,
+                retryAfterSeconds: error.retryAfterSeconds,
+            });
+            return;
+        }
         const message = error instanceof Error ? error.message : 'POS PIN authentication failed';
-        res.status(401).json({ status: 'error', message });
+        res.status(401).json({ status: 'error', code: 'INVALID_PIN', message });
     }
 };
 exports.postPosPinSwitch = postPosPinSwitch;
+const postUnlockPinLockout = async (req, res) => {
+    try {
+        const tenantId = req.user?.tenantId;
+        const supervisorUserId = req.user?.userId;
+        const role = req.user?.role;
+        if (!tenantId || !supervisorUserId || !role) {
+            res.status(401).json({ status: 'error', message: 'Unauthorized session' });
+            return;
+        }
+        const parsed = pos_terminal_validator_1.unlockPosPinLockoutSchema.safeParse(req.body);
+        if (!parsed.success) {
+            res.status(400).json({
+                status: 'error',
+                message: parsed.error.issues[0]?.message || 'Invalid unlock payload',
+            });
+            return;
+        }
+        const authorized = await (0, role_service_1.getUserAuthorizedBranches)(tenantId, supervisorUserId, role);
+        if (authorized !== 'ALL' && !authorized.includes(parsed.data.branchId)) {
+            res.status(403).json({
+                status: 'error',
+                message: 'You are not authorized to manage POS lockouts for the selected branch.',
+            });
+            return;
+        }
+        const result = await posRepo.unlockPosPinLockout({
+            tenantId,
+            branchId: parsed.data.branchId,
+            supervisorUserId,
+            targetUserId: parsed.data.userId,
+            terminalId: parsed.data.terminalId,
+            reason: parsed.data.reason,
+            ipAddress: req.ip || null,
+        });
+        res.status(200).json({
+            status: 'success',
+            data: result,
+            message: 'POS PIN lockout cleared by supervisor.',
+        });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to clear PIN lockout';
+        res.status(400).json({ status: 'error', message });
+    }
+};
+exports.postUnlockPinLockout = postUnlockPinLockout;
 const putStaffPosPin = async (req, res) => {
     // Prevent globalAuditLogger from persisting plaintext PIN from req.body
     res.locals.auditLogged = true;
@@ -258,7 +332,7 @@ const putStaffPosPin = async (req, res) => {
         if (!parsed.success) {
             res.status(400).json({
                 status: 'error',
-                message: parsed.error.issues[0]?.message || 'PIN must be 4 to 6 numeric digits',
+                message: parsed.error.issues[0]?.message || 'New POS PIN must be exactly 6 numeric digits',
             });
             return;
         }
@@ -281,3 +355,61 @@ const putStaffPosPin = async (req, res) => {
     }
 };
 exports.putStaffPosPin = putStaffPosPin;
+const getPosSplashDisplay = async (req, res) => {
+    try {
+        const tenantId = req.user?.tenantId;
+        const userId = req.user?.userId;
+        const role = req.user?.role;
+        if (!tenantId || !userId || !role) {
+            res.status(401).json({ status: 'error', message: 'Unauthorized session' });
+            return;
+        }
+        const parsed = pos_terminal_validator_1.posBootstrapQuerySchema.safeParse(req.query);
+        const branchId = parsed.success
+            ? (parsed.data.branchId ?? req.user?.defaultBranchId ?? null)
+            : (req.user?.defaultBranchId ?? null);
+        if (branchId) {
+            const authorized = await (0, role_service_1.getUserAuthorizedBranches)(tenantId, userId, role);
+            if (authorized !== 'ALL' && !authorized.includes(branchId)) {
+                res.status(403).json({ status: 'error', message: 'Unauthorized branch scope' });
+                return;
+            }
+        }
+        const data = await posRepo.getPosSplashDisplayData(tenantId, branchId);
+        res.status(200).json({ status: 'success', data });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to load POS splash display';
+        res.status(500).json({ status: 'error', message });
+    }
+};
+exports.getPosSplashDisplay = getPosSplashDisplay;
+const putPosDisplaySettings = async (req, res) => {
+    try {
+        const tenantId = req.user?.tenantId;
+        const userId = req.user?.userId;
+        if (!tenantId || !userId) {
+            res.status(401).json({ status: 'error', message: 'Unauthorized session' });
+            return;
+        }
+        const parsed = pos_terminal_validator_1.upsertPosDisplaySettingsSchema.safeParse(req.body);
+        if (!parsed.success) {
+            res.status(400).json({
+                status: 'error',
+                message: parsed.error.issues[0]?.message || 'Invalid display settings payload',
+            });
+            return;
+        }
+        const saved = await posRepo.upsertPosDisplaySettingsRecord(tenantId, userId, parsed.data);
+        res.status(200).json({
+            status: 'success',
+            data: saved,
+            message: 'POS splash & idle lock screen configuration saved.',
+        });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to save POS display settings';
+        res.status(400).json({ status: 'error', message });
+    }
+};
+exports.putPosDisplaySettings = putPosDisplaySettings;
