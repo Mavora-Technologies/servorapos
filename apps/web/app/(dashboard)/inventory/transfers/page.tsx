@@ -1,30 +1,26 @@
-// apps/web/app/%28dashboard%29/inventory/transfers/page.tsx
+// apps/web/app/(dashboard)/inventory/transfers/page.tsx
 'use client';
 
-import { useEffect, useState, useMemo, Suspense } from 'react';
+import { useEffect, useState, useMemo, useCallback, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
-import { 
-  Truck, 
-  Plus, 
-  ArrowRight, 
-  ChevronRight, 
-  Search, 
-  Clock, 
-  CheckCircle2, 
-  AlertCircle, 
-  X, 
-  Package, 
-  Building2, 
-  Send, 
-  Inbox, 
+import {
+  Truck,
+  Plus,
+  ArrowRight,
+  ChevronRight,
+  Search,
+  Clock,
+  CheckCircle2,
+  AlertCircle,
+  X,
+  Package,
+  Building2,
+  Send,
+  Inbox,
   Trash2,
-  Snowflake,
-  ShieldAlert,
-  DollarSign,
   AlertOctagon,
-  Gauge,
-  UserCheck
+  RefreshCw,
 } from 'lucide-react';
 import { fetchApi } from '@/lib/api';
 
@@ -86,9 +82,11 @@ interface BranchOption {
 interface InventoryOption {
   id: number;
   name: string;
+  sku?: string | null;
   unit: string;
   currentStock: string;
   costPrice: string;
+  isActive?: boolean;
 }
 
 interface FleetOption {
@@ -101,6 +99,28 @@ interface FleetOption {
   currentStatus?: string;
 }
 
+interface RequestItemRow {
+  inventoryItemId: number;
+  requestedQuantity: number;
+}
+
+function extractInventoryArray(res: unknown): InventoryOption[] {
+  if (!res || typeof res !== 'object') return [];
+  const data = (res as { data?: unknown }).data;
+  if (Array.isArray(data)) return data as InventoryOption[];
+  if (data && typeof data === 'object') {
+    const obj = data as { items?: unknown; inventory?: unknown };
+    if (Array.isArray(obj.items)) return obj.items as InventoryOption[];
+    if (Array.isArray(obj.inventory)) return obj.inventory as InventoryOption[];
+  }
+  return [];
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
 function StockTransfersContent() {
   const searchParams = useSearchParams();
   const assignVehicleId = searchParams.get('assignVehicleId');
@@ -111,6 +131,8 @@ function StockTransfersContent() {
   const [inventoryList, setInventoryList] = useState<InventoryOption[]>([]);
   const [fleetList, setFleetList] = useState<FleetOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [pageBanner, setPageBanner] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   // Filters & Search
   const [searchTerm, setSearchTerm] = useState('');
@@ -122,7 +144,6 @@ function StockTransfersContent() {
 
   // Dynamic Waybill Action Buffers
   const [selectedFleetId, setSelectedFleetId] = useState<string>('');
-  const [isCustomCarrier, setIsCustomCarrier] = useState(false);
   const [vehiclePlate, setVehiclePlate] = useState('');
   const [driverName, setDriverName] = useState('');
   const [dispatchTemp, setDispatchTemp] = useState('');
@@ -135,17 +156,20 @@ function StockTransfersContent() {
   const [sourceBranchId, setSourceBranchId] = useState<string>('');
   const [destinationBranchId, setDestinationBranchId] = useState<string>('');
   const [transferNotes, setTransferNotes] = useState('');
-  const [requestItems, setRequestItems] = useState<{ inventoryItemId: number; requestedQuantity: number }[]>([]);
+  const [requestItems, setRequestItems] = useState<RequestItemRow[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setIsLoading(true);
+    setPageError(null);
     try {
-      const [transfersRes, branchesRes, invRes, fleetRes] = await Promise.all([
+      const [transfersRes, branchesRes, invItemsRes, fleetRes] = await Promise.all([
         fetchApi('/api/v1/inventory/transfers'),
         fetchApi('/api/v1/branches'),
-        fetchApi('/api/v1/inventory'),
+        fetchApi('/api/v1/inventory/items').catch(() =>
+          fetchApi('/api/v1/inventory').catch(() => ({ data: [] }))
+        ),
         fetchApi('/api/v1/inventory/transfers/fleet').catch(() => ({ data: [] })),
       ]);
 
@@ -153,40 +177,50 @@ function StockTransfersContent() {
         setTransfers(transfersRes.data.transfers || transfersRes.data || []);
         setSummary(transfersRes.data.summary || null);
       }
+
       if (branchesRes?.data && Array.isArray(branchesRes.data)) {
         setBranches(branchesRes.data);
-        if (branchesRes.data.length >= 2) {
-          setSourceBranchId(String(branchesRes.data[0].id));
-          setDestinationBranchId(String(branchesRes.data[1].id));
-        } else if (branchesRes.data.length === 1) {
-          setSourceBranchId(String(branchesRes.data[0].id));
-          setDestinationBranchId('');
-        }
+        setSourceBranchId((prev) => {
+          if (prev && branchesRes.data.some((b: BranchOption) => String(b.id) === prev)) {
+            return prev;
+          }
+          return branchesRes.data.length >= 1 ? String(branchesRes.data[0].id) : '';
+        });
+        setDestinationBranchId((prev) => {
+          if (prev && branchesRes.data.some((b: BranchOption) => String(b.id) === prev)) {
+            return prev;
+          }
+          return branchesRes.data.length >= 2 ? String(branchesRes.data[1].id) : '';
+        });
       }
-      if (invRes?.data && Array.isArray(invRes.data)) {
-        setInventoryList(invRes.data);
-      }
+
+      const parsedInventory = extractInventoryArray(invItemsRes).filter(
+        (item) => item.isActive !== false
+      );
+      setInventoryList(parsedInventory);
+
       if (fleetRes?.data) {
         const list = Array.isArray(fleetRes.data)
           ? fleetRes.data
           : Array.isArray(fleetRes.data.vehicles)
-          ? fleetRes.data.vehicles
-          : [];
+            ? fleetRes.data.vehicles
+            : [];
         setFleetList(list);
       }
-    } catch (err) {
-      console.error('Failed to load transfers:', err);
+    } catch (err: unknown) {
+      setPageError(getErrorMessage(err, 'Failed to load stock transfers data.'));
     } finally {
       setIsLoading(false);
     }
-  };
-
-  useEffect(() => {
-    loadData();
   }, []);
 
-  const openTransferDetails = async (id: number) => {
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const openTransferDetails = useCallback(async (id: number) => {
     setIsDetailLoading(true);
+    setPageError(null);
     try {
       const res = await fetchApi(`/api/v1/inventory/transfers/${id}`);
       if (res?.data) {
@@ -206,84 +240,136 @@ function StockTransfersContent() {
         setQtyBuffer(qBuf);
         setBatchBuffer(bBuf);
         setSelectedFleetId('');
-        setIsCustomCarrier(false);
         setVehiclePlate(res.data.carrierVehiclePlate || '');
         setDriverName(res.data.driverName || '');
         setDispatchTemp(res.data.dispatchTempProbe || '');
         setArrivalTemp('');
       }
-    } catch (err: any) {
-      alert(err.message || 'Failed to fetch details');
+    } catch (err: unknown) {
+      setPageError(getErrorMessage(err, 'Failed to fetch transfer manifest details.'));
     } finally {
       setIsDetailLoading(false);
     }
-  };
+  }, []);
 
-  const handleFleetSelect = (fleetIdStr: string) => {
-    setSelectedFleetId(fleetIdStr);
-    if (fleetIdStr === 'CUSTOM') {
-      setIsCustomCarrier(true);
-      setVehiclePlate('');
-      setDriverName('');
-    } else {
-      setIsCustomCarrier(false);
-      const fleetItem = Array.isArray(fleetList) ? fleetList.find((f) => String(f.id) === fleetIdStr) : null;
-      if (fleetItem) {
-        setVehiclePlate(fleetItem.vehiclePlate);
-        setDriverName(fleetItem.driverName || '');
-      } else {
+  const handleFleetSelect = useCallback(
+    (fleetIdStr: string) => {
+      setSelectedFleetId(fleetIdStr);
+      if (fleetIdStr === 'CUSTOM') {
         setVehiclePlate('');
         setDriverName('');
+      } else {
+        const fleetItem = Array.isArray(fleetList)
+          ? fleetList.find((f) => String(f.id) === fleetIdStr)
+          : null;
+        if (fleetItem) {
+          setVehiclePlate(fleetItem.vehiclePlate);
+          setDriverName(fleetItem.driverName || '');
+        } else {
+          setVehiclePlate('');
+          setDriverName('');
+        }
       }
+    },
+    [fleetList]
+  );
+
+  const handleAddItemToRequest = useCallback(() => {
+    setModalError(null);
+    if (inventoryList.length === 0) {
+      setModalError(
+        'No active raw materials or inventory items found. Add items in the Inventory Ledger first.'
+      );
+      return;
     }
-  };
+
+    setRequestItems((prev) => {
+      const usedIds = new Set(prev.map((r) => r.inventoryItemId));
+      const nextAvailable = inventoryList.find((inv) => !usedIds.has(inv.id));
+
+      if (!nextAvailable) {
+        setModalError('All available inventory items have already been added to this transfer.');
+        return prev;
+      }
+
+      return [...prev, { inventoryItemId: nextAvailable.id, requestedQuantity: 1 }];
+    });
+  }, [inventoryList]);
+
+  const openNewTransferModal = useCallback(() => {
+    setModalError(null);
+    setTransferNotes('');
+    if (inventoryList.length > 0) {
+      setRequestItems([{ inventoryItemId: inventoryList[0].id, requestedQuantity: 1 }]);
+    } else {
+      setRequestItems([]);
+    }
+    setIsNewModalOpen(true);
+  }, [inventoryList]);
 
   // Auto-respond to ?assignVehicleId from Fleet Console
   useEffect(() => {
     if (assignVehicleId && transfers.length > 0 && fleetList.length > 0) {
       const pendingTransfer = transfers.find((t) => t.status === 'PENDING');
       if (pendingTransfer) {
-        openTransferDetails(pendingTransfer.id);
+        void openTransferDetails(pendingTransfer.id);
         handleFleetSelect(assignVehicleId);
       } else {
-        handleAddItemToRequest();
-        setIsNewModalOpen(true);
+        openNewTransferModal();
       }
     }
-  }, [assignVehicleId, transfers.length, fleetList.length]);
-
-  const handleAddItemToRequest = () => {
-    if (inventoryList.length === 0) return;
-    setRequestItems((prev) => [
-      ...prev,
-      { inventoryItemId: inventoryList[0].id, requestedQuantity: 20 },
-    ]);
-  };
+  }, [
+    assignVehicleId,
+    transfers,
+    fleetList.length,
+    openTransferDetails,
+    handleFleetSelect,
+    openNewTransferModal,
+  ]);
 
   const handleRemoveItemFromRequest = (idx: number) => {
+    setModalError(null);
     setRequestItems((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleCreateTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (requestItems.length === 0) {
-      alert('Please add at least one inventory item to the transfer request');
+    setModalError(null);
+
+    if (!sourceBranchId || !destinationBranchId) {
+      setModalError('Select both a source branch and a destination branch.');
       return;
     }
     if (sourceBranchId === destinationBranchId) {
-      alert('Source and destination branches must be different');
+      setModalError('Source and destination branches must be different.');
+      return;
+    }
+    if (requestItems.length === 0) {
+      setModalError('Add at least one raw material or inventory item to the transfer order.');
       return;
     }
 
+    const seenIds = new Set<number>();
+    for (const row of requestItems) {
+      if (!row.inventoryItemId || row.requestedQuantity <= 0) {
+        setModalError('Each transfer item must have a valid material and quantity greater than zero.');
+        return;
+      }
+      if (seenIds.has(row.inventoryItemId)) {
+        setModalError('Duplicate raw materials found. Combine quantities into a single line.');
+        return;
+      }
+      seenIds.add(row.inventoryItemId);
+    }
+
     setIsSubmitting(true);
-    setModalError(null);
     try {
       await fetchApi('/api/v1/inventory/transfers', {
         method: 'POST',
         body: JSON.stringify({
           sourceBranchId: parseInt(sourceBranchId, 10),
           destinationBranchId: parseInt(destinationBranchId, 10),
-          notes: transferNotes || undefined,
+          notes: transferNotes.trim() || undefined,
           items: requestItems,
         }),
       });
@@ -291,9 +377,10 @@ function StockTransfersContent() {
       setIsNewModalOpen(false);
       setRequestItems([]);
       setTransferNotes('');
-      loadData();
-    } catch (err: any) {
-      setModalError(err.message || 'Failed to create transfer request');
+      setPageBanner('Stock Transport Order (STO) raised and queued for warehouse dispatch.');
+      await loadData();
+    } catch (err: unknown) {
+      setModalError(getErrorMessage(err, 'Failed to create transfer request.'));
     } finally {
       setIsSubmitting(false);
     }
@@ -310,7 +397,13 @@ function StockTransfersContent() {
       return;
     }
 
-    if (!confirm(`Dispatch STO ${activeTransfer.transferNumber}? Stock will be moved into In-Transit custody.`)) return;
+    if (
+      !confirm(
+        `Dispatch STO ${activeTransfer.transferNumber}? Stock will be moved into In-Transit custody.`
+      )
+    ) {
+      return;
+    }
 
     try {
       const itemsPayload = activeTransfer.items.map((item) => ({
@@ -329,17 +422,23 @@ function StockTransfersContent() {
         }),
       });
 
-      alert('Consignment successfully placed into In-Transit Fleet Custody');
+      setPageBanner(`STO ${activeTransfer.transferNumber} dispatched into In-Transit fleet custody.`);
       setActiveTransfer(null);
-      loadData();
-    } catch (err: any) {
-      alert(err.message || 'Failed to dispatch shipment');
+      await loadData();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err, 'Failed to dispatch shipment'));
     }
   };
 
   const handleReceive = async () => {
     if (!activeTransfer) return;
-    if (!confirm(`Confirm arrival of STO ${activeTransfer.transferNumber}? Received items will deposit into ${activeTransfer.destinationBranchName} inventory.`)) return;
+    if (
+      !confirm(
+        `Confirm arrival of STO ${activeTransfer.transferNumber}? Received items will deposit into ${activeTransfer.destinationBranchName} inventory.`
+      )
+    ) {
+      return;
+    }
 
     try {
       const itemsPayload = activeTransfer.items.map((item) => ({
@@ -355,22 +454,24 @@ function StockTransfersContent() {
         }),
       });
 
-      alert('Consignment verified and deposited into branch storeroom.');
+      setPageBanner(`STO ${activeTransfer.transferNumber} verified and credited to destination storeroom.`);
       setActiveTransfer(null);
-      loadData();
-    } catch (err: any) {
-      alert(err.message || 'Failed to receive shipment');
+      await loadData();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err, 'Failed to receive shipment'));
     }
   };
 
   const filteredTransfers = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
     return transfers.filter((t) => {
       const matchesSearch =
-        t.transferNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        t.sourceBranchName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        t.destinationBranchName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (t.carrierVehiclePlate && t.carrierVehiclePlate.toLowerCase().includes(searchTerm.toLowerCase())) ||
-        (t.driverName && t.driverName.toLowerCase().includes(searchTerm.toLowerCase()));
+        !q ||
+        t.transferNumber.toLowerCase().includes(q) ||
+        t.sourceBranchName.toLowerCase().includes(q) ||
+        t.destinationBranchName.toLowerCase().includes(q) ||
+        (t.carrierVehiclePlate && t.carrierVehiclePlate.toLowerCase().includes(q)) ||
+        (t.driverName && t.driverName.toLowerCase().includes(q));
 
       let matchesStatus = true;
       if (statusFilter === 'DISCREPANCY') {
@@ -400,7 +501,7 @@ function StockTransfersContent() {
       case 'COMPLETED':
         return (
           <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-md border border-emerald-200">
-            <CheckCircle2 size={11} /> RECEIVED & STORED
+            <CheckCircle2 size={11} /> RECEIVED &amp; STORED
           </span>
         );
       case 'DISCREPANCY_COMPLETED':
@@ -420,6 +521,46 @@ function StockTransfersContent() {
 
   return (
     <div className="space-y-6">
+      {pageBanner && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-3 rounded-2xl text-xs font-semibold"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+            <span>{pageBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPageBanner(null)}
+            aria-label="Dismiss notification"
+            className="text-emerald-700 hover:text-emerald-950 cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {pageError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 bg-rose-50 border border-rose-200 text-rose-800 px-4 py-3 rounded-2xl text-xs font-semibold"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="text-rose-600 shrink-0" />
+            <span>{pageError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPageError(null)}
+            aria-label="Dismiss error"
+            className="text-rose-700 hover:text-rose-950 cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Top Banner Navigation */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-2xl border border-gray-100 shadow-xs">
         <div>
@@ -432,13 +573,23 @@ function StockTransfersContent() {
             </Link>
             <span className="text-xs font-bold text-servora-navy">Inter-Branch Logistics</span>
           </div>
-          <h1 className="text-xl font-bold text-servora-navy">Stock Transport Orders (STO) & Consignments</h1>
+          <h1 className="text-xl font-bold text-servora-navy">
+            Stock Transport Orders (STO) &amp; Consignments
+          </h1>
           <p className="text-xs sm:text-sm text-servora-deepTeal mt-0.5">
             Coordinate commissary bulk replenishment, in-transit fleet custody, cold-chain waybills, and shrinkage write-offs.
           </p>
         </div>
 
         <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            disabled={isLoading}
+            className="bg-slate-50 border border-gray-200 text-servora-deepTeal text-xs font-semibold px-3 py-2.5 rounded-xl hover:bg-gray-100 transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={isLoading ? 'animate-spin' : ''} /> Refresh
+          </button>
           <Link
             href="/inventory/transfers/fleet"
             className="bg-slate-50 border border-gray-200 text-servora-navy text-xs font-semibold px-4 py-2.5 rounded-xl hover:bg-gray-100 transition-colors flex items-center gap-1.5"
@@ -446,13 +597,11 @@ function StockTransfersContent() {
             <Truck size={14} /> Fleet Console
           </Link>
           <button
-            onClick={() => {
-              handleAddItemToRequest();
-              setIsNewModalOpen(true);
-            }}
+            type="button"
+            onClick={openNewTransferModal}
             className="bg-servora-core text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-xs hover:bg-blue-700 transition-colors flex items-center gap-2 cursor-pointer"
           >
-            <Plus size={15} /> Raise Stock Transport Order
+            <Plus size={15} /> Raise Stock Transfer Order
           </button>
         </div>
       </div>
@@ -462,11 +611,15 @@ function StockTransfersContent() {
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex items-center justify-between">
             <div>
-              <span className="text-[11px] font-bold uppercase text-gray-400 tracking-wider">In-Transit Fleet Custody</span>
+              <span className="text-[11px] font-bold uppercase text-gray-400 tracking-wider">
+                In-Transit Fleet Custody
+              </span>
               <h3 className="text-lg font-bold text-blue-700 mt-1">
                 KES {summary.inTransitValuation.toLocaleString(undefined, { minimumFractionDigits: 2 })}
               </h3>
-              <span className="text-[11px] text-blue-600 font-medium">Across {summary.activeTransitCount} active shipments</span>
+              <span className="text-[11px] text-blue-600 font-medium">
+                Across {summary.activeTransitCount} active shipments
+              </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
               <Truck size={20} />
@@ -475,9 +628,13 @@ function StockTransfersContent() {
 
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex items-center justify-between">
             <div>
-              <span className="text-[11px] font-bold uppercase text-gray-400 tracking-wider">Requisitions Pending Pick</span>
+              <span className="text-[11px] font-bold uppercase text-gray-400 tracking-wider">
+                Requisitions Pending Pick
+              </span>
               <h3 className="text-lg font-bold text-amber-700 mt-1">{summary.pendingCount} Orders</h3>
-              <span className="text-[11px] text-amber-600 font-medium">Awaiting warehouse dispatch</span>
+              <span className="text-[11px] text-amber-600 font-medium">
+                Awaiting warehouse dispatch
+              </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
               <Clock size={20} />
@@ -486,9 +643,15 @@ function StockTransfersContent() {
 
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-xs flex items-center justify-between">
             <div>
-              <span className="text-[11px] font-bold uppercase text-gray-400 tracking-wider">Total Consignments</span>
-              <h3 className="text-lg font-bold text-servora-navy mt-1">{summary.totalTransfers} Records</h3>
-              <span className="text-[11px] text-servora-deepTeal font-medium">Audited multi-branch transfers</span>
+              <span className="text-[11px] font-bold uppercase text-gray-400 tracking-wider">
+                Total Consignments
+              </span>
+              <h3 className="text-lg font-bold text-servora-navy mt-1">
+                {summary.totalTransfers} Records
+              </h3>
+              <span className="text-[11px] text-servora-deepTeal font-medium">
+                Audited multi-branch transfers
+              </span>
             </div>
             <div className="w-10 h-10 rounded-xl bg-gray-50 text-servora-navy flex items-center justify-center">
               <Package size={20} />
@@ -520,9 +683,12 @@ function StockTransfersContent() {
           ].map((tab) => (
             <button
               key={tab.id}
+              type="button"
               onClick={() => setStatusFilter(tab.id)}
               className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                statusFilter === tab.id ? 'bg-white shadow-xs text-servora-navy font-bold' : 'text-gray-500 hover:text-gray-900'
+                statusFilter === tab.id
+                  ? 'bg-white shadow-xs text-servora-navy font-bold'
+                  : 'text-gray-500 hover:text-gray-900'
               }`}
             >
               {tab.label}
@@ -548,7 +714,7 @@ function StockTransfersContent() {
                 <tr className="bg-slate-50 text-servora-deepTeal uppercase tracking-wider border-b border-gray-100 text-[11px] font-bold">
                   <th className="py-3.5 px-4">STO Number</th>
                   <th className="py-3.5 px-4">Origin &rarr; Destination Route</th>
-                  <th className="py-3.5 px-4">Carrier & Fleet</th>
+                  <th className="py-3.5 px-4">Carrier &amp; Fleet</th>
                   <th className="py-3.5 px-4 text-right">Transfer Valuation</th>
                   <th className="py-3.5 px-4">Status</th>
                   <th className="py-3.5 px-4">Dispatched Date</th>
@@ -576,7 +742,9 @@ function StockTransfersContent() {
                       {t.carrierVehiclePlate ? (
                         <div>
                           <span className="font-mono font-bold block">{t.carrierVehiclePlate}</span>
-                          <span className="text-[10px] text-gray-400">Driver: {t.driverName || 'N/A'}</span>
+                          <span className="text-[10px] text-gray-400">
+                            Driver: {t.driverName || 'N/A'}
+                          </span>
                         </div>
                       ) : (
                         <span className="text-gray-400 italic">Not Assigned</span>
@@ -584,7 +752,10 @@ function StockTransfersContent() {
                     </td>
 
                     <td className="py-3.5 px-4 text-right font-mono font-bold text-servora-navy">
-                      KES {parseFloat(t.totalValuation).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      KES{' '}
+                      {parseFloat(t.totalValuation).toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                      })}
                       {parseFloat(t.transitLossValuation) > 0 && (
                         <span className="block text-[10px] text-rose-600">
                           -KES {parseFloat(t.transitLossValuation).toFixed(2)} (Loss)
@@ -592,9 +763,7 @@ function StockTransfersContent() {
                       )}
                     </td>
 
-                    <td className="py-3.5 px-4">
-                      {getStatusBadge(t.status)}
-                    </td>
+                    <td className="py-3.5 px-4">{getStatusBadge(t.status)}</td>
 
                     <td className="py-3.5 px-4 text-gray-500 font-mono text-[11px]">
                       {t.dispatchedAt ? new Date(t.dispatchedAt).toLocaleDateString() : '-'}
@@ -606,8 +775,10 @@ function StockTransfersContent() {
 
                     <td className="py-3.5 px-4 text-right">
                       <button
-                        onClick={() => openTransferDetails(t.id)}
-                        className="inline-flex items-center gap-1 px-3 py-1 bg-servora-pale text-servora-core rounded-lg font-bold text-xs hover:bg-blue-100 transition-colors cursor-pointer"
+                        type="button"
+                        disabled={isDetailLoading}
+                        onClick={() => void openTransferDetails(t.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1 bg-servora-pale text-servora-core rounded-lg font-bold text-xs hover:bg-blue-100 transition-colors cursor-pointer disabled:opacity-50"
                       >
                         Inspect Manifest &rarr;
                       </button>
@@ -622,19 +793,31 @@ function StockTransfersContent() {
 
       {/* INSPECT & DISPATCH/RECEIVE MODAL */}
       {activeTransfer && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs"
+        >
           <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-xl border border-gray-100 space-y-4 max-h-[85vh] overflow-y-auto">
             <div className="flex justify-between items-center border-b border-gray-100 pb-3">
               <div>
                 <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-bold text-servora-navy">{activeTransfer.transferNumber}</h3>
+                  <h3 className="text-sm font-bold text-servora-navy">
+                    {activeTransfer.transferNumber}
+                  </h3>
                   {getStatusBadge(activeTransfer.status)}
                 </div>
                 <p className="text-[11px] text-servora-deepTeal mt-0.5">
-                  Route: <strong>{activeTransfer.sourceBranchName}</strong> &rarr; <strong>{activeTransfer.destinationBranchName}</strong>
+                  Route: <strong>{activeTransfer.sourceBranchName}</strong> &rarr;{' '}
+                  <strong>{activeTransfer.destinationBranchName}</strong>
                 </p>
               </div>
-              <button onClick={() => setActiveTransfer(null)} className="text-gray-400 hover:text-servora-navy cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setActiveTransfer(null)}
+                aria-label="Close transfer manifest"
+                className="text-gray-400 hover:text-servora-navy cursor-pointer"
+              >
                 <X size={18} />
               </button>
             </div>
@@ -644,7 +827,7 @@ function StockTransfersContent() {
               <div className="p-3.5 bg-blue-50/60 border border-blue-100 rounded-xl space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase text-servora-navy tracking-wider block">
-                    Cold-Chain Logistics & Carrier Fleet Assignment
+                    Cold-Chain Logistics &amp; Carrier Fleet Assignment
                   </span>
                   {Array.isArray(fleetList) && fleetList.length > 0 && (
                     <span className="text-[10px] text-servora-deepTeal">
@@ -655,18 +838,24 @@ function StockTransfersContent() {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="col-span-2 sm:col-span-1">
-                    <label className="block text-[10px] font-bold text-gray-500 mb-1">Company Fleet Vehicle</label>
+                    <label className="block text-[10px] font-bold text-gray-500 mb-1">
+                      Company Fleet Vehicle
+                    </label>
                     <select
                       value={selectedFleetId}
                       onChange={(e) => handleFleetSelect(e.target.value)}
                       className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white font-medium"
                     >
                       <option value="">Select registered fleet...</option>
-                      {Array.isArray(fleetList) && fleetList.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          {f.vehiclePlate} ({f.vehicleType ? f.vehicleType.replace('_', ' ') : 'Fleet'}) - {f.driverName || 'No Driver'} {f.currentStatus === 'IN_TRANSIT' ? '⚠️ (In Transit)' : ''}
-                        </option>
-                      ))}
+                      {Array.isArray(fleetList) &&
+                        fleetList.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.vehiclePlate} (
+                            {f.vehicleType ? f.vehicleType.replace('_', ' ') : 'Fleet'}) -{' '}
+                            {f.driverName || 'No Driver'}{' '}
+                            {f.currentStatus === 'IN_TRANSIT' ? '⚠️ (In Transit)' : ''}
+                          </option>
+                        ))}
                       <option value="CUSTOM">+ Specify Third-Party (3PL) Logistics</option>
                     </select>
                   </div>
@@ -686,7 +875,9 @@ function StockTransfersContent() {
                   </div>
 
                   <div>
-                    <label className="block text-[10px] font-bold text-gray-500 mb-1">Driver / Agent Full Name *</label>
+                    <label className="block text-[10px] font-bold text-gray-500 mb-1">
+                      Driver / Agent Full Name *
+                    </label>
                     <input
                       type="text"
                       required
@@ -698,7 +889,9 @@ function StockTransfersContent() {
                   </div>
 
                   <div>
-                    <label className="block text-[10px] font-bold text-gray-500 mb-1">Dispatch Temp Probe (°C)</label>
+                    <label className="block text-[10px] font-bold text-gray-500 mb-1">
+                      Dispatch Temp Probe (°C)
+                    </label>
                     <input
                       type="number"
                       step="0.1"
@@ -717,15 +910,20 @@ function StockTransfersContent() {
               <div className="p-3.5 bg-amber-50/60 border border-amber-200 rounded-xl space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase text-amber-900 tracking-wider">
-                    Arrival Cold-Chain & QC Intake
+                    Arrival Cold-Chain &amp; QC Intake
                   </span>
                   <span className="text-xs text-amber-800 font-mono">
-                    Departure Temp: {activeTransfer.dispatchTempProbe ? `${activeTransfer.dispatchTempProbe}°C` : 'N/A'}
+                    Departure Temp:{' '}
+                    {activeTransfer.dispatchTempProbe
+                      ? `${activeTransfer.dispatchTempProbe}°C`
+                      : 'N/A'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-3 pt-1">
                   <div>
-                    <label className="block text-[10px] font-bold text-gray-600 mb-1">Arrival Temperature Probe (°C)</label>
+                    <label className="block text-[10px] font-bold text-gray-600 mb-1">
+                      Arrival Temperature Probe (°C)
+                    </label>
                     <input
                       type="number"
                       step="0.1"
@@ -736,9 +934,12 @@ function StockTransfersContent() {
                     />
                   </div>
                   <div>
-                    <label className="block text-[10px] font-bold text-gray-600 mb-1">Carrier Transport Reference</label>
+                    <label className="block text-[10px] font-bold text-gray-600 mb-1">
+                      Carrier Transport Reference
+                    </label>
                     <span className="block text-xs font-mono font-bold text-servora-navy py-1.5">
-                      {activeTransfer.carrierVehiclePlate || 'N/A'} (Driver: {activeTransfer.driverName || 'N/A'})
+                      {activeTransfer.carrierVehiclePlate || 'N/A'} (Driver:{' '}
+                      {activeTransfer.driverName || 'N/A'})
                     </span>
                   </div>
                 </div>
@@ -758,10 +959,13 @@ function StockTransfersContent() {
                       <th className="p-3 text-right">Requested</th>
                       <th className="p-3 text-right">Dispatched</th>
                       <th className="p-3 text-right">Received</th>
-                      {activeTransfer.status === 'PENDING' && <th className="p-3 text-center">Batch Lot #</th>}
-                      {activeTransfer.status !== 'COMPLETED' && activeTransfer.status !== 'DISCREPANCY_COMPLETED' && (
-                        <th className="p-3 text-center">Verification Input</th>
+                      {activeTransfer.status === 'PENDING' && (
+                        <th className="p-3 text-center">Batch Lot #</th>
                       )}
+                      {activeTransfer.status !== 'COMPLETED' &&
+                        activeTransfer.status !== 'DISCREPANCY_COMPLETED' && (
+                          <th className="p-3 text-center">Verification Input</th>
+                        )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
@@ -775,17 +979,22 @@ function StockTransfersContent() {
                           <td className="p-3 font-semibold text-servora-navy">
                             {line.itemName}
                             <span className="block text-[10px] text-gray-400 font-mono">
-                              {line.itemSku || 'NO-SKU'} {line.batchNumber ? `(Lot: ${line.batchNumber})` : ''}
+                              {line.itemSku || 'NO-SKU'}{' '}
+                              {line.batchNumber ? `(Lot: ${line.batchNumber})` : ''}
                             </span>
                           </td>
                           <td className="p-3 text-right font-mono font-medium">
                             {parseFloat(line.requestedQuantity)} {line.itemUnit}
                           </td>
                           <td className="p-3 text-right font-mono font-medium text-gray-600">
-                            {line.sentQuantity ? `${parseFloat(line.sentQuantity)} ${line.itemUnit}` : '-'}
+                            {line.sentQuantity
+                              ? `${parseFloat(line.sentQuantity)} ${line.itemUnit}`
+                              : '-'}
                           </td>
                           <td className="p-3 text-right font-mono font-bold text-emerald-700">
-                            {line.receivedQuantity ? `${parseFloat(line.receivedQuantity)} ${line.itemUnit}` : '-'}
+                            {line.receivedQuantity
+                              ? `${parseFloat(line.receivedQuantity)} ${line.itemUnit}`
+                              : '-'}
                           </td>
 
                           {activeTransfer.status === 'PENDING' && (
@@ -794,31 +1003,40 @@ function StockTransfersContent() {
                                 type="text"
                                 placeholder="e.g. LOT-B2"
                                 value={batchBuffer[line.id] ?? ''}
-                                onChange={(e) => setBatchBuffer({ ...batchBuffer, [line.id]: e.target.value })}
+                                onChange={(e) =>
+                                  setBatchBuffer({ ...batchBuffer, [line.id]: e.target.value })
+                                }
                                 className="w-24 px-2 py-1 text-xs border border-gray-300 rounded-lg text-center font-mono font-semibold"
                               />
                             </td>
                           )}
 
-                          {activeTransfer.status !== 'COMPLETED' && activeTransfer.status !== 'DISCREPANCY_COMPLETED' && (
-                            <td className="p-3 text-center">
-                              <div className="inline-flex items-center gap-1">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="0.001"
-                                  value={qtyBuffer[line.id] ?? ''}
-                                  onChange={(e) => setQtyBuffer({ ...qtyBuffer, [line.id]: e.target.value })}
-                                  className="w-20 px-2 py-1 text-xs border border-gray-300 rounded-lg text-center font-bold font-mono"
-                                />
-                                {activeTransfer.status === 'IN_TRANSIT' && transitShrinkage > 0 && (
-                                  <span className="text-[10px] text-rose-600 font-bold block" title="Shrinkage written off to waste">
-                                    -{transitShrinkage} {line.itemUnit}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                          )}
+                          {activeTransfer.status !== 'COMPLETED' &&
+                            activeTransfer.status !== 'DISCREPANCY_COMPLETED' && (
+                              <td className="p-3 text-center">
+                                <div className="inline-flex items-center gap-1">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    step="0.001"
+                                    value={qtyBuffer[line.id] ?? ''}
+                                    onChange={(e) =>
+                                      setQtyBuffer({ ...qtyBuffer, [line.id]: e.target.value })
+                                    }
+                                    className="w-20 px-2 py-1 text-xs border border-gray-300 rounded-lg text-center font-bold font-mono"
+                                  />
+                                  {activeTransfer.status === 'IN_TRANSIT' &&
+                                    transitShrinkage > 0 && (
+                                      <span
+                                        className="text-[10px] text-rose-600 font-bold block"
+                                        title="Shrinkage written off to waste"
+                                      >
+                                        -{transitShrinkage} {line.itemUnit}
+                                      </span>
+                                    )}
+                                </div>
+                              </td>
+                            )}
                         </tr>
                       );
                     })}
@@ -840,19 +1058,21 @@ function StockTransfersContent() {
               <div className="flex items-center gap-2">
                 {activeTransfer.status === 'PENDING' && (
                   <button
+                    type="button"
                     onClick={handleDispatch}
                     className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white rounded-xl text-xs font-bold hover:bg-blue-700 transition-colors shadow-xs cursor-pointer"
                   >
-                    <Send size={13} /> Confirm & Dispatch Waybill
+                    <Send size={13} /> Confirm &amp; Dispatch Waybill
                   </button>
                 )}
 
                 {activeTransfer.status === 'IN_TRANSIT' && (
                   <button
+                    type="button"
                     onClick={handleReceive}
                     className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 transition-colors shadow-xs cursor-pointer"
                   >
-                    <Inbox size={13} /> Inspect & Credit Stock
+                    <Inbox size={13} /> Inspect &amp; Credit Stock
                   </button>
                 )}
               </div>
@@ -863,29 +1083,50 @@ function StockTransfersContent() {
 
       {/* CREATE TRANSFER REQUEST MODAL */}
       {isNewModalOpen && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-sto-modal-title"
+          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs"
+        >
           <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-xl border border-gray-100 space-y-4 max-h-[85vh] overflow-y-auto">
             <div className="flex justify-between items-center border-b border-gray-100 pb-3">
               <div>
-                <h3 className="text-sm font-bold text-servora-navy">Initiate Stock Transport Order (STO)</h3>
-                <p className="text-[11px] text-servora-deepTeal">Source replenishment stock from warehouse or outlet</p>
+                <h3 id="create-sto-modal-title" className="text-sm font-bold text-servora-navy">
+                  Initiate Stock Transport Order (STO)
+                </h3>
+                <p className="text-[11px] text-servora-deepTeal">
+                  Source replenishment stock from warehouse or outlet
+                </p>
               </div>
-              <button onClick={() => setIsNewModalOpen(false)} className="text-gray-400 hover:text-servora-navy cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setIsNewModalOpen(false)}
+                aria-label="Close modal"
+                className="text-gray-400 hover:text-servora-navy cursor-pointer"
+              >
                 <X size={18} />
               </button>
             </div>
 
             <form onSubmit={handleCreateTransfer} className="space-y-4">
               {modalError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs">
-                  {modalError}
+                <div
+                  role="alert"
+                  className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-semibold flex items-center gap-2"
+                >
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{modalError}</span>
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-servora-navy mb-1">Source (Dispatching Branch) *</label>
+                  <label className="block text-xs font-bold text-servora-navy mb-1">
+                    Source (Dispatching Branch) *
+                  </label>
                   <select
+                    required
                     value={sourceBranchId}
                     onChange={(e) => setSourceBranchId(e.target.value)}
                     className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs focus:border-servora-core focus:outline-none bg-white font-medium"
@@ -899,8 +1140,11 @@ function StockTransfersContent() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-servora-navy mb-1">Destination (Receiving Branch) *</label>
+                  <label className="block text-xs font-bold text-servora-navy mb-1">
+                    Destination (Receiving Branch) *
+                  </label>
                   <select
+                    required
                     value={destinationBranchId}
                     onChange={(e) => setDestinationBranchId(e.target.value)}
                     className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs focus:border-servora-core focus:outline-none bg-white font-medium"
@@ -917,74 +1161,124 @@ function StockTransfersContent() {
 
               {branches.length < 2 && (
                 <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs flex items-center justify-between">
-                  <span>At least two active branch locations are required to execute stock transfers.</span>
+                  <span>
+                    At least two active branch locations are required to execute stock transfers.
+                  </span>
                   <Link href="/settings/branches" className="font-bold underline text-amber-900 ml-2">
                     Add Branch
                   </Link>
                 </div>
               )}
 
-              {/* Items List */}
-              <div className="space-y-2 border-t border-gray-100 pt-3">
+              {/* Transfer Items Section */}
+              <div className="space-y-2.5 border-t border-gray-100 pt-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-servora-navy">Transfer Items</span>
+                  <span className="text-xs font-bold text-servora-navy">
+                    Transfer Items ({requestItems.length})
+                  </span>
                   <button
                     type="button"
                     onClick={handleAddItemToRequest}
-                    className="text-xs font-semibold text-servora-core hover:underline flex items-center gap-1 cursor-pointer"
+                    className="text-xs font-bold text-servora-core hover:text-blue-700 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-servora-pale hover:bg-blue-100 transition-colors cursor-pointer"
                   >
-                    <Plus size={13} /> Add Ingredient
+                    <Plus size={13} /> Add Raw Material
                   </button>
                 </div>
 
-                <div className="space-y-2">
-                  {requestItems.map((item, idx) => (
-                    <div key={idx} className="flex items-center gap-2 bg-slate-50 p-2 rounded-xl border border-gray-200">
-                      <select
-                        value={item.inventoryItemId}
-                        onChange={(e) => {
-                          const updated = [...requestItems];
-                          updated[idx].inventoryItemId = parseInt(e.target.value, 10);
-                          setRequestItems(updated);
-                        }}
-                        className="flex-1 px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
-                      >
-                        {inventoryList.map((inv) => (
-                          <option key={inv.id} value={inv.id}>
-                            {inv.name} ({inv.unit})
-                          </option>
-                        ))}
-                      </select>
+                {inventoryList.length === 0 ? (
+                  <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-2">
+                    <span>No active raw materials found in Inventory Ledger.</span>
+                    <Link
+                      href="/inventory"
+                      className="font-bold underline text-amber-950 shrink-0"
+                    >
+                      Open Inventory &rarr;
+                    </Link>
+                  </div>
+                ) : requestItems.length === 0 ? (
+                  <div className="p-4 bg-slate-50 border border-dashed border-gray-300 rounded-xl text-center text-xs text-gray-500">
+                    Click <strong>+ Add Raw Material</strong> above to add items to this Stock Transport Order.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {requestItems.map((item, idx) => {
+                      const selectedInv = inventoryList.find(
+                        (inv) => inv.id === item.inventoryItemId
+                      );
 
-                      <input
-                        type="number"
-                        min="0.001"
-                        step="0.001"
-                        required
-                        placeholder="Qty"
-                        value={item.requestedQuantity}
-                        onChange={(e) => {
-                          const updated = [...requestItems];
-                          updated[idx].requestedQuantity = parseFloat(e.target.value) || 0;
-                          setRequestItems(updated);
-                        }}
-                        className="w-24 px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white text-center font-bold"
-                      />
+                      return (
+                        <div
+                          key={`${idx}-${item.inventoryItemId}`}
+                          className="flex items-center gap-2 bg-slate-50 p-2 rounded-xl border border-gray-200"
+                        >
+                          <select
+                            aria-label="Select raw material"
+                            value={item.inventoryItemId}
+                            onChange={(e) => {
+                              const nextId = parseInt(e.target.value, 10);
+                              setRequestItems((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, inventoryItemId: nextId } : row
+                                )
+                              );
+                            }}
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white font-medium text-servora-navy"
+                          >
+                            {inventoryList.map((inv) => (
+                              <option key={inv.id} value={inv.id}>
+                                {inv.name} ({inv.unit}) — Stock:{' '}
+                                {parseFloat(inv.currentStock || '0').toLocaleString()}
+                              </option>
+                            ))}
+                          </select>
 
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveItemFromRequest(idx)}
-                        className="p-1.5 text-gray-400 hover:text-red-500 rounded-lg cursor-pointer"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <input
+                              type="number"
+                              min="0.001"
+                              step="0.001"
+                              required
+                              aria-label="Requested quantity"
+                              placeholder="Qty"
+                              value={item.requestedQuantity}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                setRequestItems((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? { ...row, requestedQuantity: Number.isNaN(val) ? 0 : val }
+                                      : row
+                                  )
+                                );
+                              }}
+                              className="w-20 px-2 py-1.5 text-xs border border-gray-300 rounded-lg bg-white text-center font-mono font-bold"
+                            />
+                            {selectedInv && (
+                              <span className="text-[10px] font-mono text-gray-500 w-9 truncate">
+                                {selectedInv.unit}
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveItemFromRequest(idx)}
+                            aria-label="Remove raw material"
+                            className="p-1.5 text-gray-400 hover:text-rose-600 rounded-lg cursor-pointer shrink-0"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-servora-navy mb-1">Transfer Notes / Logistics Ref</label>
+                <label className="block text-xs font-bold text-servora-navy mb-1">
+                  Transfer Notes / Logistics Ref
+                </label>
                 <input
                   type="text"
                   placeholder="e.g. Replenishment for weekend rush via Company Van"
@@ -1004,7 +1298,7 @@ function StockTransfersContent() {
                 </button>
                 <button
                   type="submit"
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || requestItems.length === 0 || branches.length < 2}
                   className="px-4 py-2 text-xs font-bold bg-servora-core text-white rounded-xl hover:bg-blue-700 shadow-xs disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   {isSubmitting ? 'Submitting...' : 'Create Transfer Order'}
@@ -1020,11 +1314,13 @@ function StockTransfersContent() {
 
 export default function StockTransfersPage() {
   return (
-    <Suspense fallback={
-      <div className="p-12 text-center text-xs font-medium text-servora-deepTeal animate-pulse">
-        Loading transfers console...
-      </div>
-    }>
+    <Suspense
+      fallback={
+        <div className="p-12 text-center text-xs font-medium text-servora-deepTeal animate-pulse">
+          Loading transfers console...
+        </div>
+      }
+    >
       <StockTransfersContent />
     </Suspense>
   );
