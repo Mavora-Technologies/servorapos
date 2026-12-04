@@ -3,7 +3,7 @@ import dotenv from 'dotenv';
 dotenv.config({ path: '.env' }); // <-- Load this FIRST
 
 import express, { Express, Request, Response, NextFunction } from 'express';
-import cors from 'cors';
+import cors, { CorsOptions } from 'cors';
 
 // Core & Authentication Routes
 import systemRoutes from './routes/system.routes';
@@ -149,27 +149,29 @@ const allowedOrigins = Array.from(
   )
 );
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow non-browser requests (Postman, curl, server-to-server, M-Pesa callbacks)
-      if (!origin) return callback(null, true);
-      const normalized = normalizeOrigin(origin);
-      if (allowedOrigins.includes(normalized) || process.env.NODE_ENV !== 'production') {
-        callback(null, true);
-      } else {
-        const corsError = new Error(`CORS policy violation: Origin ${origin} not allowed.`) as Error & {
-          status?: number;
-        };
-        corsError.status = 403;
-        callback(corsError);
-      }
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Branch-Id', 'X-Terminal-Id'],
-  })
-);
+const corsOptions: CorsOptions = {
+  origin: (origin, callback) => {
+    // Allow non-browser requests (Postman, curl, server-to-server, M-Pesa callbacks)
+    if (!origin) return callback(null, true);
+    const normalized = normalizeOrigin(origin);
+    if (allowedOrigins.includes(normalized) || process.env.NODE_ENV !== 'production') {
+      callback(null, true);
+    } else {
+      const corsError = new Error(`CORS policy violation: Origin ${origin} not allowed.`) as Error & {
+        status?: number;
+      };
+      corsError.status = 403;
+      callback(corsError);
+    }
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  // Omit allowedHeaders so cors dynamically reflects Access-Control-Request-Headers
+  // (permits Authorization, Content-Type, X-Branch-Id, X-Pos-Terminal-Id, etc.)
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
