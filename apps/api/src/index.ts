@@ -125,36 +125,63 @@ import posTerminalRoutes from './routes/pos-terminal.routes';
 const app: Express = express();
 const port = process.env.PORT || 8000;
 
-const normalizeOrigin = (url: string): string => url.trim().replace(/\/+$/, '');
+const normalizeOrigin = (url: string): string => url.trim().replace(/\/+$/, '').toLowerCase();
 
 const envCorsOrigins = (process.env.CORS_ORIGINS || '')
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);
 
-const allowedOrigins = Array.from(
-  new Set(
-    [
-      'http://localhost:3000',
-      'https://servorapos.co.ke',
-      'https://www.servorapos.co.ke',
-      'https://servora.mavoratechnologies.com',
-      'https://www.servora.mavoratechnologies.com',
-      'https://servorapos.pages.dev',
-      process.env.FRONTEND_URL,
-      ...envCorsOrigins,
-    ]
-      .filter(Boolean)
-      .map((origin) => normalizeOrigin(origin as string))
-  )
+const exactAllowedOrigins = new Set(
+  [
+    'http://localhost:3000',
+    'https://servorapos.co.ke',
+    'https://www.servorapos.co.ke',
+    'https://servora.mavoratechnologies.com',
+    'https://www.servora.mavoratechnologies.com',
+    'https://servorapos.pages.dev',
+    process.env.FRONTEND_URL,
+    ...envCorsOrigins,
+  ]
+    .filter(Boolean)
+    .map((origin) => normalizeOrigin(origin as string))
 );
+
+const isAllowedOrigin = (origin: string): boolean => {
+  const normalized = normalizeOrigin(origin);
+  if (exactAllowedOrigins.has(normalized)) return true;
+
+  try {
+    const { protocol, hostname } = new URL(normalized);
+    if (protocol !== 'https:' && protocol !== 'http:') return false;
+
+    // Allow root and any subdomain of servorapos.co.ke, mavoratechnologies.com, and servorapos.pages.dev
+    if (
+      hostname === 'servorapos.co.ke' ||
+      hostname.endsWith('.servorapos.co.ke') ||
+      hostname === 'mavoratechnologies.com' ||
+      hostname.endsWith('.mavoratechnologies.com') ||
+      hostname === 'servorapos.pages.dev' ||
+      hostname.endsWith('.servorapos.pages.dev')
+    ) {
+      return true;
+    }
+
+    if (process.env.NODE_ENV !== 'production' && (hostname === 'localhost' || hostname === '127.0.0.1')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+};
 
 const corsOptions: CorsOptions = {
   origin: (origin, callback) => {
     // Allow non-browser requests (Postman, curl, server-to-server, M-Pesa callbacks)
     if (!origin) return callback(null, true);
-    const normalized = normalizeOrigin(origin);
-    if (allowedOrigins.includes(normalized) || process.env.NODE_ENV !== 'production') {
+    if (isAllowedOrigin(origin) || process.env.NODE_ENV !== 'production') {
       callback(null, true);
     } else {
       const corsError = new Error(`CORS policy violation: Origin ${origin} not allowed.`) as Error & {
@@ -171,7 +198,6 @@ const corsOptions: CorsOptions = {
 };
 
 app.use(cors(corsOptions));
-app.options('*', cors(corsOptions));
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -326,8 +352,10 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   });
 });
 
-app.listen(port, () => {
-  console.log(`[server]: Servora API is running at http://localhost:${port}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(port, () => {
+    console.log(`[server]: Servora API is running at http://localhost:${port}`);
+  });
+}
 
 export default app;
