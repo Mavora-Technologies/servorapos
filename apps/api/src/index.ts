@@ -125,26 +125,49 @@ import posTerminalRoutes from './routes/pos-terminal.routes';
 const app: Express = express();
 const port = process.env.PORT || 8000;
 
-const allowedOrigins = [
-  'http://localhost:3000',
-  'https://servora.mavoratechnologies.com',
-  'https://www.servora.mavoratechnologies.com',
-  'https://servorapos.pages.dev',
-  process.env.FRONTEND_URL,
-].filter(Boolean) as string[];
+const normalizeOrigin = (url: string): string => url.trim().replace(/\/+$/, '');
+
+const envCorsOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const allowedOrigins = Array.from(
+  new Set(
+    [
+      'http://localhost:3000',
+      'https://servorapos.co.ke',
+      'https://www.servorapos.co.ke',
+      'https://servora.mavoratechnologies.com',
+      'https://www.servora.mavoratechnologies.com',
+      'https://servorapos.pages.dev',
+      process.env.FRONTEND_URL,
+      ...envCorsOrigins,
+    ]
+      .filter(Boolean)
+      .map((origin) => normalizeOrigin(origin as string))
+  )
+);
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow non-browser requests (Postman, curl, server-to-server)
+      // Allow non-browser requests (Postman, curl, server-to-server, M-Pesa callbacks)
       if (!origin) return callback(null, true);
-      if (allowedOrigins.includes(origin) || process.env.NODE_ENV !== 'production') {
+      const normalized = normalizeOrigin(origin);
+      if (allowedOrigins.includes(normalized) || process.env.NODE_ENV !== 'production') {
         callback(null, true);
       } else {
-        callback(new Error(`CORS policy violation: Origin ${origin} not allowed.`));
+        const corsError = new Error(`CORS policy violation: Origin ${origin} not allowed.`) as Error & {
+          status?: number;
+        };
+        corsError.status = 403;
+        callback(corsError);
       }
     },
     credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Branch-Id', 'X-Terminal-Id'],
   })
 );
 
@@ -227,7 +250,6 @@ app.use('/api/v1/finance/payables', payablesRoutes);
 app.use('/api/v1/finance/taxes', taxesRoutes);
 app.use('/api/v1/finance/adjustments', adjustmentsRoutes);
 
-
 // 8. Analytics & Real-Time Events
 app.use('/api/v1/analytics', analyticsRoutes);
 app.use('/api/v1/notifications', notificationRoutes);
@@ -242,7 +264,7 @@ app.use('/api/v1/staff/cashier-assignments', cashierAssignmentRoutes);
 app.use('/api/v1/staff/performance', performanceRoutes);
 app.use('/api/v1/staff/commissions', commissionRoutes);
 
-// 10 . Settings, Financials & Service Models, Receipts & Printers, Kitchen Configurations
+// 10. Settings, Financials & Service Models, Receipts & Printers, Kitchen Configurations
 app.use('/api/v1/settings/financial', financialRoutes);
 app.use('/api/v1/settings/service-models', serviceModelRoutes);
 app.use('/api/v1/settings/receipts', receiptRoutes);
@@ -275,7 +297,7 @@ app.use('/api/v1/loyalty/transactions', loyaltyTransactionsRoutes);
 app.use('/api/v1/loyalty/rewards', loyaltyRewardsRoutes);
 app.use('/api/v1/loyalty', loyaltyRoutes);
 
-// 12 POS Terminal Context, CRM Lookup & Promo Validation, marketing/CRM modules 
+// 12. POS Terminal Context, CRM Lookup & Promo Validation, marketing/CRM modules
 app.use('/api/v1/pos', posTerminalRoutes);
 app.use('/api/v1/marketing/promotions', promotionalDiscountRoutes);
 app.use('/api/v1/marketing/templates', marketingTemplateRoutes);
@@ -289,14 +311,17 @@ app.use('/api/v1/ai-assistant/inventory', predictiveInventoryRoutes);
 app.use('/api/v1/ai-assistant/forecasting', forecastingRoutes);
 app.use('/api/v1/ai-assistant', aiAssistantRoutes);
 
-
 /* ==========================================================================
    GLOBAL ERROR HANDLING & SERVER LIFECYCLE
    ========================================================================== */
 
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   console.error(err.stack);
-  res.status(500).json({ status: 'error', message: err.message || 'Internal server error' });
+  const statusCode = typeof err.status === 'number' ? err.status : 500;
+  res.status(statusCode).json({
+    status: 'error',
+    message: err.message || 'Internal server error',
+  });
 });
 
 app.listen(port, () => {

@@ -5,7 +5,13 @@ export const SITE_CONFIG = {
   name: 'Servora',
   fullName: 'Servora — Hotel, Restaurant & Hospitality Management System',
   tagline: 'Simplify Service. Grow Smarter.',
-  url: 'https://servora.mavoratechnologies.com',
+  url: 'https://servorapos.co.ke',
+  alternateUrls: [
+    'https://www.servorapos.co.ke',
+    'https://servora.mavoratechnologies.com',
+    'https://www.servora.mavoratechnologies.com',
+    'https://servorapos.pages.dev',
+  ],
   parentCompany: {
     name: 'Mavora Technologies Ltd',
     url: 'https://mavoratechnologies.com',
@@ -46,8 +52,10 @@ export function buildPageMetadata({
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const canonicalUrl =
     normalizedPath === '/' ? SITE_CONFIG.url : `${SITE_CONFIG.url}${normalizedPath}`;
+  const ogImageUrl = `${SITE_CONFIG.url}${SITE_CONFIG.ogImage}`;
 
   return {
+    metadataBase: new URL(SITE_CONFIG.url),
     title,
     description,
     ...(keywords && keywords.length > 0 ? { keywords } : {}),
@@ -76,7 +84,7 @@ export function buildPageMetadata({
       description,
       images: [
         {
-          url: SITE_CONFIG.ogImage,
+          url: ogImageUrl,
           width: 512,
           height: 512,
           alt: `${title} — ${SITE_CONFIG.name} by ${SITE_CONFIG.parentCompany.name}`,
@@ -87,7 +95,7 @@ export function buildPageMetadata({
       card: 'summary_large_image',
       title,
       description,
-      images: [SITE_CONFIG.ogImage],
+      images: [ogImageUrl],
     },
   };
 }

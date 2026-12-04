@@ -1,15 +1,41 @@
 // apps/web/components/landing/HeroVideoPlayer.tsx
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 const DEMO_VIDEO_ID = 'w3cbAFig5oA';
+const PRIMARY_DOMAIN = 'servorapos.co.ke';
+
+const SUPPORTED_DOMAINS = new Set([
+  'servorapos.co.ke',
+  'www.servorapos.co.ke',
+  'servora.mavoratechnologies.com',
+  'www.servora.mavoratechnologies.com',
+  'servorapos.pages.dev',
+]);
 
 export default function HeroVideoPlayer() {
   const [isPlaying, setIsPlaying] = useState(false);
+  const [activeDomain, setActiveDomain] = useState(PRIMARY_DOMAIN);
+  const [embedOrigin, setEmbedOrigin] = useState(`https://${PRIMARY_DOMAIN}`);
   const [thumbSrc, setThumbSrc] = useState(
     `https://i.ytimg.com/vi/${DEMO_VIDEO_ID}/maxresdefault.jpg`
   );
+
+  useEffect(() => {
+    const hostname = window.location.hostname.toLowerCase();
+    if (SUPPORTED_DOMAINS.has(hostname)) {
+      setActiveDomain(hostname.replace(/^www\./, ''));
+      setEmbedOrigin(window.location.origin);
+    } else if (hostname === 'localhost' || hostname === '127.0.0.1') {
+      setActiveDomain(PRIMARY_DOMAIN);
+      setEmbedOrigin(window.location.origin);
+    }
+  }, []);
+
+  const embedUrl = `https://www.youtube-nocookie.com/embed/${DEMO_VIDEO_ID}?autoplay=1&rel=0&modestbranding=1&origin=${encodeURIComponent(
+    embedOrigin
+  )}`;
 
   return (
     <div className="relative w-full mx-auto">
@@ -28,7 +54,7 @@ export default function HeroVideoPlayer() {
             <span className="w-2.5 h-2.5 rounded-full bg-amber-500/80 flex-shrink-0" />
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80 flex-shrink-0" />
             <span className="ml-2 text-[11px] font-mono text-gray-300 truncate">
-              servora.mavoratechnologies.com &bull; Dashboard Demo (1:48)
+              {activeDomain} &bull; Dashboard Demo (1:48)
             </span>
           </div>
           <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-servora-teal/20 px-2.5 py-0.5 text-[10px] font-bold text-servora-teal ring-1 ring-inset ring-servora-teal/30 flex-shrink-0">
@@ -91,7 +117,7 @@ export default function HeroVideoPlayer() {
           ) : (
             <iframe
               className="absolute inset-0 w-full h-full border-0"
-              src={`https://www.youtube-nocookie.com/embed/${DEMO_VIDEO_ID}?autoplay=1&rel=0&modestbranding=1`}
+              src={embedUrl}
               title="Run Your Restaurant & Hotel Smarter with Servora POS: One Dashboard Complete Restaurant Visibility"
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
               referrerPolicy="strict-origin-when-cross-origin"
