@@ -12,7 +12,7 @@ import { PRICING_PLANS, PRICING_FAQS } from '@/lib/pricing/plans';
 export const metadata: Metadata = buildPageMetadata({
   title: 'Servora Pricing Kenya | Restaurant POS & Hospitality Software Plans',
   description:
-    'Explore Servora restaurant and hospitality software pricing in Kenya. Compare Starter, Business, Professional, and Enterprise plans from KSh 2,500/month, with flexible monthly, six-month, and annual billing.',
+    'Explore Servora restaurant and hospitality software pricing in Kenya. Compare Starter, Business, Professional, and Enterprise plans from KSh 1,500/month, with flexible monthly, six-month, and annual billing.',
   path: '/pricing',
   keywords: [
     'Restaurant POS pricing Kenya',

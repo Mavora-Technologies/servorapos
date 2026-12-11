@@ -75,7 +75,7 @@ export const PRICING_PLANS: PricingPlan[] = [
   {
     id: 'starter',
     name: 'Starter',
-    monthlyPrice: 2500,
+    monthlyPrice: 1500,
     bestFor: 'Independent cafés & single-outlet eateries',
     description:
       'Essential POS, order management, and daily sales reporting for single-outlet businesses beginning their digital transformation.',
@@ -92,7 +92,7 @@ export const PRICING_PLANS: PricingPlan[] = [
   {
     id: 'business',
     name: 'Business',
-    monthlyPrice: 4500,
+    monthlyPrice: 2500,
     bestFor: 'Growing restaurants & busy cafés',
     description:
       'Connected front-of-house and kitchen workflows with Kitchen Display Systems (KDS) and Safaricom M-Pesa Daraja integration.',
@@ -109,7 +109,7 @@ export const PRICING_PLANS: PricingPlan[] = [
   {
     id: 'professional',
     name: 'Professional',
-    monthlyPrice: 8000,
+    monthlyPrice: 5000,
     badge: 'Recommended',
     recommended: true,
     bestFor: 'Established restaurants, bars & hotels',
@@ -128,7 +128,7 @@ export const PRICING_PLANS: PricingPlan[] = [
   {
     id: 'enterprise',
     name: 'Enterprise',
-    monthlyPrice: 15000,
+    monthlyPrice: 12000,
     bestFor: 'Multi-branch groups & hospitality portfolios',
     description:
       'Centralized operational oversight, multi-branch management, and consolidated reporting for growing hospitality groups.',
@@ -195,7 +195,7 @@ export const PRICING_FAQS: PricingFaq[] = [
   {
     question: 'How much does Servora restaurant and hospitality software cost in Kenya?',
     answer:
-      'Servora offers four transparent KES subscription tiers: Starter (KSh 2,500/month) for single-outlet cafés, Business (KSh 4,500/month) with Kitchen Display System and M-Pesa Daraja integration, Professional (KSh 8,000/month) with recipe costing and waste tracking, and Enterprise (KSh 15,000/month) for multi-branch hospitality groups.',
+      'Servora offers four transparent KES subscription tiers: Starter (KSh 1,500/month) for single-outlet cafés, Business (KSh 2,500/month) with Kitchen Display System and M-Pesa Daraja integration, Professional (KSh 5,000/month) with recipe costing and waste tracking, and Enterprise (KSh 12,000/month) for multi-branch hospitality groups.',
   },
   {
     question: 'Do annual subscriptions include a discount?',
